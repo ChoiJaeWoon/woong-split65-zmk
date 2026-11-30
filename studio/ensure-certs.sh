@@ -12,4 +12,5 @@ openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
   -out ./certs/studio.crt \
   -subj "/CN=Woong Split65 Studio" \
   -addext "subjectAltName=IP:192.168.123.123,IP:100.97.109.34,DNS:home-server.tail95aaa4.ts.net,DNS:localhost,IP:127.0.0.1"
-chmod 644 ./certs/studio.crt ./certs/studio.key
+chmod 600 ./certs/studio.key
+chmod 644 ./certs/studio.crt

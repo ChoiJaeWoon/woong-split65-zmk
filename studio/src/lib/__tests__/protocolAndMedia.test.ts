@@ -1,13 +1,16 @@
 import { describe, expect, it } from "vitest";
 import {
   ALBUM_MAX_PAYLOAD,
+  WOONG_CHUNK_NO_ACK,
   WOONG_FMT_PAL8,
   WOONG_FMT_RGB565,
   WOONG_OP_MEDIA_CHUNK,
+  WOONG_OP_MEDIA_CLEAR,
   WOONG_OP_MEDIA_COMMIT,
   WOONG_OP_MEDIA_START,
   WOONG_OP_SET_COMBO,
   WOONG_OP_SET_WIDGETS,
+  buildClearMediaPacket,
   buildMediaUploadPackets,
   buildSetComboPacket,
   buildSetWidgetsPacket,
@@ -88,21 +91,32 @@ describe("protocol binary framing & Review Focus guards", () => {
     });
   });
 
-  it("builds START -> 56-byte CHUNKs -> COMMIT with verified CRC32 (Review Focus #2)", () => {
-    const payload = new Uint8Array(130).map((_, i) => i & 0xff);
+  it("builds START -> windowed 56-byte CHUNKs -> COMMIT with verified CRC32 (Review Focus #2)", () => {
+    const payload = new Uint8Array(56 * 10 + 18).map((_, i) => i & 0xff); // 11 chunks (seq 0..10)
     const seq = buildMediaUploadPackets({
       payload,
       frameCount: 1,
       frameMs: 100,
       format: WOONG_FMT_RGB565,
     });
-    // 1 START + ceil(130/56)=3 CHUNKs + 1 COMMIT = 5 packets
-    expect(seq).toHaveLength(5);
+    // 1 START + 11 CHUNKs + 1 COMMIT = 13 packets
+    expect(seq).toHaveLength(13);
     expect(seq[0][0]).toBe(WOONG_OP_MEDIA_START);
+    // Chunk seq 0 (seq[1]) is intermediate -> NO_ACK bit set
+    expect(WOONG_CHUNK_NO_ACK).toBe(0x80);
     expect(seq[1][0]).toBe(WOONG_OP_MEDIA_CHUNK);
-    expect(seq[1][3]).toBe(56);
-    expect(seq[3][3]).toBe(18);
-    expect(seq[4][0]).toBe(WOONG_OP_MEDIA_COMMIT);
+    expect(seq[1][3]).toBe(56 | 0x80);
+    // Chunk seq 7 (8th chunk, seq[8]) requests ACK -> NO_ACK bit cleared
+    expect(seq[8][3]).toBe(56);
+    // Final chunk seq 10 (seq[11], 18 bytes) requests ACK -> NO_ACK bit cleared
+    expect(seq[11][3]).toBe(18);
+    expect(seq[12][0]).toBe(WOONG_OP_MEDIA_COMMIT);
+  });
+
+  it("builds OP_MEDIA_CLEAR packet to restore built-in starfield background", () => {
+    const pkt = buildClearMediaPacket();
+    expect(pkt).toHaveLength(63);
+    expect(pkt[0]).toBe(WOONG_OP_MEDIA_CLEAR);
   });
 
   it("generates HTTPS port 8443 redirect URL for non-localhost HTTP visits (Review Focus #5)", () => {
@@ -137,6 +151,12 @@ describe("protocol binary framing & Review Focus guards", () => {
     expect(state?.widgets.ble.darkPill).toBe(false);
     expect(state?.widgets.layer.visible).toBe(false);
     expect(state?.widgets.layer.y).toBe(140);
+
+    // Dongle OP_PING reply (0x01) has a 4-byte format and must NOT be parsed as RightDeviceState
+    const pingAck = new Uint8Array(63);
+    pingAck[0] = 0x80;
+    pingAck[1] = 0x01;
+    expect(parseGetStateResponse(pingAck)).toBeNull();
   });
 });
 

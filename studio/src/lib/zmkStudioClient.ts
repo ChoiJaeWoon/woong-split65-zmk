@@ -4,7 +4,11 @@ import {
   type RpcConnection,
 } from "@zmkfirmware/zmk-studio-ts-client";
 import { connect as connectSerial } from "@zmkfirmware/zmk-studio-ts-client/transport/serial";
-import type { Keymap, BehaviorBinding } from "@zmkfirmware/zmk-studio-ts-client/keymap";
+import {
+  SetLayerBindingResponse,
+  type BehaviorBinding,
+  type Keymap,
+} from "@zmkfirmware/zmk-studio-ts-client/keymap";
 
 export interface BehaviorSummary {
   id: number;
@@ -140,6 +144,10 @@ export function formatBindingLabel(
 export async function connectZmkStudioDongle(): Promise<ZmkStudioSession> {
   const transport = await connectSerial();
   const conn = create_rpc_connection(transport);
+  /* Drain notification tee branch so unread notifications never accumulate in memory */
+  void conn.notification_readable
+    .pipeTo(new WritableStream({ write() {} }))
+    .catch(() => {});
 
   const infoResp = await call_rpc(conn, { core: { getDeviceInfo: true } });
   const deviceName = infoResp.core?.getDeviceInfo?.name || "Woong Split65";
@@ -178,7 +186,7 @@ export async function connectZmkStudioDongle(): Promise<ZmkStudioSession> {
     transBehaviorId,
     keymap,
     async setBinding(layerId, keyPosition, binding) {
-      await call_rpc(conn, {
+      const r = await call_rpc(conn, {
         keymap: {
           setLayerBinding: {
             layerId,
@@ -187,6 +195,12 @@ export async function connectZmkStudioDongle(): Promise<ZmkStudioSession> {
           },
         },
       });
+      if (
+        r.keymap?.setLayerBinding !== undefined &&
+        r.keymap.setLayerBinding !== SetLayerBindingResponse.SET_LAYER_BINDING_RESP_OK
+      ) {
+        throw new Error(`해당 키 동작을 할당할 수 없습니다 (응답 코드 ${r.keymap.setLayerBinding}).`);
+      }
     },
     async saveChanges() {
       const r = await call_rpc(conn, { keymap: { saveChanges: true } });

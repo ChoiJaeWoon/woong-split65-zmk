@@ -197,6 +197,7 @@ export async function decodeMediaFileTo80x160(file: File): Promise<{
   const dw = bitmap.width * scale;
   const dh = bitmap.height * scale;
   ctx.drawImage(bitmap, (LCD_W - dw) / 2, (LCD_H - dh) / 2, dw, dh);
+  bitmap.close();
 
   return {
     frames: [new Uint8ClampedArray(ctx.getImageData(0, 0, LCD_W, LCD_H).data)],

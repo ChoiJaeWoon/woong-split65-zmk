@@ -5,14 +5,28 @@
 :80 {
 	root * /srv
 	encode gzip
-	try_files {path} /index.html
-	file_server
+
+	handle /firmware/* {
+		file_server
+	}
+
+	handle {
+		try_files {path} /index.html
+		file_server
+	}
 }
 
 :443 {
-	tls /etc/caddy/certs/studio.crt /etc/caddy/certs/studio.key
+	tls /data/certs/studio.crt /data/certs/studio.key
 	root * /srv
 	encode gzip
-	try_files {path} /index.html
-	file_server
+
+	handle /firmware/* {
+		file_server
+	}
+
+	handle {
+		try_files {path} /index.html
+		file_server
+	}
 }

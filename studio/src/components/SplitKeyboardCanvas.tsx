@@ -235,6 +235,18 @@ export function SplitKeyboardCanvas({
                   88%
                 </span>
               )}
+              {widgets.ble.visible && (
+                <span
+                  style={{
+                    left: `${(widgets.ble.x / LCD_W) * 100}%`,
+                    top: `${(widgets.ble.y / LCD_H) * 100}%`,
+                    color: widgets.ble.colorHex,
+                  }}
+                  className="absolute text-[7px] font-mono-num leading-none px-0.5 rounded bg-black/65 pointer-events-none"
+                >
+                  OK
+                </span>
+              )}
               {widgets.layer.visible && (
                 <span
                   style={{

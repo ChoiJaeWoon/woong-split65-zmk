@@ -20,8 +20,12 @@ export const WOONG_OP_SET_WIDGETS = 0x1c;
 export const WOONG_OP_MEDIA_START = 0x20;
 export const WOONG_OP_MEDIA_CHUNK = 0x21;
 export const WOONG_OP_MEDIA_COMMIT = 0x22;
+export const WOONG_OP_MEDIA_CLEAR = 0x23;
 export const WOONG_OP_ACK = 0x80;
 export const WOONG_OP_ERR = 0xff;
+
+export const WOONG_CHUNK_NO_ACK = 0x80;
+export const WOONG_CHUNK_WINDOW = 8;
 
 export interface WidgetItemCfg {
   visible: boolean;
@@ -53,6 +57,13 @@ export interface MediaUploadSpec {
   format: number;
 }
 
+export interface RightDeviceState {
+  batteryPct: number;
+  bleConnected: boolean;
+  albumValid: boolean;
+  widgets: WidgetLayoutCfg;
+}
+
 export function crc32IEEE(data: Uint8Array): number {
   let c = 0xffffffff;
   for (let i = 0; i < data.length; i++) {
@@ -81,13 +92,6 @@ export function rgb565ToHex(rgb565: number): string {
     .padStart(2, "0")}`;
 }
 
-export interface RightDeviceState {
-  batteryPct: number;
-  bleConnected: boolean;
-  albumValid: boolean;
-  widgets: WidgetLayoutCfg;
-}
-
 export function buildPingPacket(): Uint8Array {
   const pkt = new Uint8Array(WOONG_PAYLOAD_LEN);
   pkt[0] = WOONG_OP_PING;
@@ -107,11 +111,17 @@ export function buildGetCombosPacket(page: number): Uint8Array {
   return pkt;
 }
 
+export function buildClearMediaPacket(): Uint8Array {
+  const pkt = new Uint8Array(WOONG_PAYLOAD_LEN);
+  pkt[0] = WOONG_OP_MEDIA_CLEAR;
+  return pkt;
+}
+
 export function parseGetStateResponse(resp63: Uint8Array): RightDeviceState | null {
   if (
     resp63.byteLength < 23 ||
     resp63[0] !== WOONG_OP_ACK ||
-    (resp63[1] !== WOONG_OP_GET_STATE && resp63[1] !== WOONG_OP_PING)
+    resp63[1] !== WOONG_OP_GET_STATE
   ) {
     return null;
   }
@@ -220,7 +230,7 @@ export function buildRgbPacket(opts: {
   dv.setUint16(3, Math.max(0, Math.min(359, Math.round(opts.hue ?? 0))), true);
   pkt[5] = Math.max(0, Math.min(100, Math.round(opts.sat ?? 100)));
   pkt[6] = Math.max(0, Math.min(100, Math.round(opts.brt ?? 45)));
-  pkt[7] = opts.target ?? 3; // 1=dongle, 2=right, 3=both
+  pkt[7] = (opts.target ?? 3) & 0x03; // 1=dongle, 2=right, 3=both
   return pkt;
 }
 
@@ -242,14 +252,20 @@ export function buildMediaUploadPackets(spec: MediaUploadSpec): Uint8Array[] {
   packets.push(start);
 
   const CHUNK_MAX = 56;
+  const totalChunks = Math.ceil(spec.payload.byteLength / CHUNK_MAX);
   let seq = 0;
   for (let off = 0; off < spec.payload.byteLength; off += CHUNK_MAX) {
-    const slice = spec.payload.subarray(off, Math.min(off + CHUNK_MAX, spec.payload.byteLength));
+    const slice = spec.payload.subarray(
+      off,
+      Math.min(off + CHUNK_MAX, spec.payload.byteLength)
+    );
     const chunk = new Uint8Array(WOONG_PAYLOAD_LEN);
     const cdv = new DataView(chunk.buffer);
     chunk[0] = WOONG_OP_MEDIA_CHUNK;
     cdv.setUint16(1, seq, true);
-    chunk[3] = slice.byteLength;
+    const isLast = seq === totalChunks - 1;
+    const wantAck = (seq + 1) % WOONG_CHUNK_WINDOW === 0 || isLast;
+    chunk[3] = wantAck ? slice.byteLength : slice.byteLength | WOONG_CHUNK_NO_ACK;
     chunk.set(slice, 4);
     packets.push(chunk);
     seq++;
@@ -276,6 +292,8 @@ export function getSecureRedirectUrl(
 export interface HidDeviceHandle {
   productName: string;
   productId: number;
+  isOpened(): boolean;
+  sendFireAndForget(pkt63: Uint8Array): Promise<void>;
   sendAndWaitAck(pkt63: Uint8Array, timeoutMs?: number): Promise<Uint8Array>;
   close(): Promise<void>;
 }
@@ -285,10 +303,15 @@ interface WebHidNavigator {
     requestDevice(opts: {
       filters: Array<{ usagePage?: number; usage?: number; productId?: number }>;
     }): Promise<any[]>;
+    addEventListener(type: string, cb: (ev: any) => void): void;
+    removeEventListener(type: string, cb: (ev: any) => void): void;
   };
 }
 
-export async function openWoongHidDevice(preferredPid?: number): Promise<HidDeviceHandle> {
+export async function openWoongHidDevice(
+  preferredPid?: number,
+  onDisconnected?: () => void
+): Promise<HidDeviceHandle> {
   const nav = navigator as unknown as WebHidNavigator;
   if (!nav.hid) {
     throw new Error("이 브라우저는 WebHID를 지원하지 않거나 HTTPS 연결이 아닙니다.");
@@ -306,10 +329,30 @@ export async function openWoongHidDevice(preferredPid?: number): Promise<HidDevi
     await dev.open();
   }
 
+  const handleDisconnect = (ev: any) => {
+    if (ev?.device === dev) {
+      nav.hid?.removeEventListener("disconnect", handleDisconnect);
+      onDisconnected?.();
+    }
+  };
+  nav.hid.addEventListener("disconnect", handleDisconnect);
+
   return {
     productName: dev.productName || "Woong Split65",
     productId: dev.productId || 0,
+    isOpened() {
+      return Boolean(dev.opened);
+    },
+    async sendFireAndForget(pkt63: Uint8Array): Promise<void> {
+      if (!dev.opened) {
+        throw new Error("장치 USB 연결이 해제되었습니다.");
+      }
+      await dev.sendReport(WOONG_REPORT_ID, pkt63);
+    },
     sendAndWaitAck(pkt63: Uint8Array, timeoutMs = 3500): Promise<Uint8Array> {
+      if (!dev.opened) {
+        return Promise.reject(new Error("장치 USB 연결이 해제되었습니다."));
+      }
       return new Promise((resolve, reject) => {
         const timer = window.setTimeout(() => {
           dev.removeEventListener("inputreport", onReport);
@@ -322,24 +365,33 @@ export async function openWoongHidDevice(preferredPid?: number): Promise<HidDevi
             ev.data.byteOffset,
             ev.data.byteLength
           );
-          if (
-            (raw[0] === WOONG_OP_ACK || raw[0] === WOONG_OP_ERR) &&
-            raw[1] === pkt63[0]
-          ) {
+          if (raw[1] !== pkt63[0]) {
+            return;
+          }
+          if (raw[0] === WOONG_OP_ERR) {
             window.clearTimeout(timer);
             dev.removeEventListener("inputreport", onReport);
-            if (raw[0] === WOONG_OP_ERR) {
-              const code = raw[2];
-              reject(
-                new Error(
-                  code === 0xee
-                    ? "우측 키보드가 아직 동글과 무선 연결되지 않았습니다."
-                    : `장치 처리 오류 (코드 ${code})`
-                )
-              );
-            } else {
-              resolve(raw);
+            const code = raw[2];
+            reject(
+              new Error(
+                code === 0xee
+                  ? "우측 키보드가 아직 동글과 무선 연결되지 않았습니다."
+                  : `장치 처리 오류 (코드 ${code})`
+              )
+            );
+            return;
+          }
+          if (raw[0] === WOONG_OP_ACK) {
+            /* For MEDIA_CHUNK ACKs, verify the 16-bit sequence number matches */
+            if (
+              pkt63[0] === WOONG_OP_MEDIA_CHUNK &&
+              (raw[2] !== pkt63[1] || raw[3] !== pkt63[2])
+            ) {
+              return;
             }
+            window.clearTimeout(timer);
+            dev.removeEventListener("inputreport", onReport);
+            resolve(raw);
           }
         };
 
@@ -352,6 +404,7 @@ export async function openWoongHidDevice(preferredPid?: number): Promise<HidDevi
       });
     },
     async close() {
+      nav.hid?.removeEventListener("disconnect", handleDisconnect);
       if (dev.opened) {
         await dev.close();
       }

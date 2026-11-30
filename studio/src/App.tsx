@@ -164,7 +164,9 @@ export default function App() {
 
   const handleConnectDongleHid = async (): Promise<HidDeviceHandle | null> => {
     try {
-      const dev = await openWoongHidDevice(DONGLE_USB_PID);
+      const dev = await openWoongHidDevice(DONGLE_USB_PID, () => {
+        setDongleHid(null);
+      });
       setDongleHid(dev);
       // Automatically pull current 16 combo slots
       try {

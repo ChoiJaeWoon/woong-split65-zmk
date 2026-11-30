@@ -11,8 +11,11 @@ import {
 import {
   ALBUM_MAX_PAYLOAD,
   RIGHT_LCD_USB_PID,
+  WOONG_CHUNK_NO_ACK,
   WOONG_FMT_PAL8,
   WOONG_FMT_RGB565,
+  WOONG_OP_MEDIA_CHUNK,
+  buildClearMediaPacket,
   buildGetStatePacket,
   buildMediaUploadPackets,
   buildSetWidgetsPacket,
@@ -182,8 +185,8 @@ export function LcdStudioTab({
     let rawX = (e.clientX - rect.left) / SCALE - 12;
     let rawY = (e.clientY - rect.top) / SCALE - 5;
     if (snapGrid && !e.shiftKey) {
-      rawX = Math.round(rawX / 4) * 4;
-      rawY = Math.round(rawY / 4) * 4;
+      rawX = Math.round(rawX / 8) * 8;
+      rawY = Math.round(rawY / 8) * 8;
     }
     updateWidgetItem(draggingKey, { x: rawX, y: rawY });
   };
@@ -220,20 +223,17 @@ export function LcdStudioTab({
   };
 
   const runMediaUpload = async (mode: "wireless" | "wired") => {
-    if (!encodedSpec) {
-      onNotify("먼저 업로드할 이미지나 GIF를 선택하거나 샘플 배경을 골라 주세요.", "err");
-      return;
-    }
-
     let dev: HidDeviceHandle | null = null;
     try {
       if (mode === "wired") {
-        if (!rightHidRef.current) {
-          rightHidRef.current = await openWoongHidDevice(RIGHT_LCD_USB_PID);
+        if (!rightHidRef.current || !rightHidRef.current.isOpened()) {
+          rightHidRef.current = await openWoongHidDevice(RIGHT_LCD_USB_PID, () => {
+            rightHidRef.current = null;
+          });
         }
         dev = rightHidRef.current;
       } else {
-        dev = dongleHid ?? (await onConnectDongleHid());
+        dev = dongleHid && dongleHid.isOpened() ? dongleHid : await onConnectDongleHid();
       }
     } catch (err: unknown) {
       onNotify(
@@ -251,6 +251,19 @@ export function LcdStudioTab({
 
     const startedAt = performance.now();
     try {
+      /* If frames === null ("기본 별빛 배경"), restore built-in starfield via OP_MEDIA_CLEAR */
+      if (!encodedSpec) {
+        setUploadProgress({
+          mode,
+          pct: 50,
+          detail: "기본 별빛 야경 배경 및 위젯 배치 적용 중...",
+        });
+        await dev.sendAndWaitAck(buildSetWidgetsPacket(widgets), 4000);
+        await dev.sendAndWaitAck(buildClearMediaPacket(), 5000);
+        onNotify("기본 별빛 야경 배경과 위젯 배치가 적용되었습니다.");
+        return;
+      }
+
       const packets = buildMediaUploadPackets(encodedSpec);
       setUploadProgress({
         mode,
@@ -261,8 +274,16 @@ export function LcdStudioTab({
       await dev.sendAndWaitAck(buildSetWidgetsPacket(widgets), 4000);
 
       for (let i = 0; i < packets.length; i++) {
-        const isHeavyStep = i === 0 || i === packets.length - 1;
-        await dev.sendAndWaitAck(packets[i], isHeavyStep ? 6000 : 3500);
+        const pkt = packets[i];
+        const noAckChunk =
+          pkt[0] === WOONG_OP_MEDIA_CHUNK && (pkt[3] & WOONG_CHUNK_NO_ACK) !== 0;
+
+        if (noAckChunk) {
+          await dev.sendFireAndForget(pkt);
+        } else {
+          const isHeavyStep = i === 0 || i === packets.length - 1;
+          await dev.sendAndWaitAck(pkt, isHeavyStep ? 6000 : 4000);
+        }
 
         if (i % 8 === 0 || i === packets.length - 1) {
           const pct = Math.max(2, Math.round(((i + 1) / packets.length) * 100));
@@ -332,7 +353,7 @@ export function LcdStudioTab({
             <button
               type="button"
               onClick={() => setSnapGrid((v) => !v)}
-              title="4px 스냅 가이드 격자 표시"
+              title="8px 스냅 격자 표시 (Shift 누른 채 드래그 시 1px 미세 이동)"
               className={`flex items-center gap-1 px-2 py-1 rounded text-[11px] cursor-pointer border ${
                 snapGrid
                   ? "bg-[#3ba4f6]/15 border-[#3ba4f6]/50 text-[#7cc4fa]"
