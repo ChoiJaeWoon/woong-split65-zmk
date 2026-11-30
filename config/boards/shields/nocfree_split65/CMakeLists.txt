@@ -1,0 +1,3 @@
+if(CONFIG_SHIELD_NOCFREE_SPLIT65_RIGHT OR CONFIG_SHIELD_NOCFREE_SPLIT65_DONGLE)
+  zephyr_library_sources(ws2812_nrf_pwm.c)
+endif()
