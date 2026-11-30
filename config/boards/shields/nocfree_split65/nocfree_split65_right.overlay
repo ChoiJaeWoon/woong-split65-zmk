@@ -1,4 +1,5 @@
 #include "nocfree_split65.dtsi"
+#include <dt-bindings/gpio/nordic-nrf-gpio.h>
 #include <dt-bindings/led/led.h>
 
 &default_transform {
@@ -6,6 +7,10 @@
 };
 
 / {
+    EXT_POWER {
+        control-gpios = <&gpio0 13 (GPIO_ACTIVE_HIGH | NRF_GPIO_DRIVE_H0H1)>;
+    };
+
     chosen {
         zmk,kscan = &kscan0;
         zmk,underglow = &led_strip;
@@ -41,7 +46,7 @@
 
     led_strip: ws2812 {
         compatible = "worldsemi,ws2812-gpio";
-        in-gpios = <&gpio0 11 GPIO_ACTIVE_HIGH>;
+        in-gpios = <&gpio0 11 (GPIO_ACTIVE_HIGH | NRF_GPIO_DRIVE_H0H1)>;
         chain-length = <3>;
         color-mapping = <LED_COLOR_ID_GREEN LED_COLOR_ID_RED LED_COLOR_ID_BLUE>;
         reset-delay = <250>;

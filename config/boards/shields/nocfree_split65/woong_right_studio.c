@@ -307,11 +307,22 @@ static void ui_refresh_handler(struct k_work *work)
     k_work_schedule_for_queue(zmk_display_work_q(), &ui_refresh_work, K_MSEC(next_ms));
 }
 
+static void ensure_ext_power_on(void)
+{
+    const struct device *ep = DEVICE_DT_GET(DT_INST(0, zmk_ext_power_generic));
+    if (device_is_ready(ep)) {
+        (void)ext_power_enable(ep);
+    }
+}
+
 static int right_activity_listener(const zmk_event_t *eh)
 {
     const struct zmk_activity_state_changed *ev = as_zmk_activity_state_changed(eh);
-    if (ev != NULL && ev->state == ZMK_ACTIVITY_ACTIVE && bg_img_obj != NULL) {
-        k_work_reschedule_for_queue(zmk_display_work_q(), &ui_refresh_work, K_NO_WAIT);
+    if (ev != NULL && ev->state == ZMK_ACTIVITY_ACTIVE) {
+        ensure_ext_power_on();
+        if (bg_img_obj != NULL) {
+            k_work_reschedule_for_queue(zmk_display_work_q(), &ui_refresh_work, K_NO_WAIT);
+        }
     }
     return ZMK_EV_EVENT_BUBBLE;
 }
@@ -321,6 +332,9 @@ ZMK_SUBSCRIPTION(woong_right_activity, zmk_activity_state_changed);
 
 lv_obj_t *zmk_display_status_screen(void)
 {
+    /* Runs inside main() AFTER settings_load(), overriding any stale NVS ext_power=false */
+    ensure_ext_power_on();
+
     lv_obj_t *scr = lv_obj_create(NULL);
     lv_obj_clear_flag(scr, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_style_bg_color(scr, lv_color_black(), 0);

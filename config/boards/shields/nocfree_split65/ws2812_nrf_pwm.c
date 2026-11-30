@@ -11,9 +11,11 @@
 #include <zephyr/device.h>
 #include <zephyr/drivers/gpio.h>
 #include <zephyr/drivers/led_strip.h>
+#include <zephyr/dt-bindings/gpio/nordic-nrf-gpio.h>
 #include <zephyr/dt-bindings/led/led.h>
 #include <zephyr/kernel.h>
 #include <zephyr/sys/util.h>
+#include <hal/nrf_gpio.h>
 #include <soc.h>
 
 /* 16 MHz PWM clock (62.5 ns/tick), COUNTERTOP = 20 -> 1.25 us (exact 800 kHz) */
@@ -71,14 +73,18 @@ static int ws2812_nrf_pwm_update_rgb(const struct device *dev,
         buf[pos++] = WS2812_PWM_LOW;
     }
 
+    /* Match CircuitPython DigitalInOut H0H1 (~10 mA high drive) + neopixel_write sequence */
+    nrf_gpio_pin_clear(cfg->psel);
+    nrf_gpio_cfg(cfg->psel,
+                 NRF_GPIO_PIN_DIR_OUTPUT,
+                 NRF_GPIO_PIN_INPUT_DISCONNECT,
+                 NRF_GPIO_PIN_NOPULL,
+                 NRF_GPIO_PIN_H0H1,
+                 NRF_GPIO_PIN_NOSENSE);
+
     NRF_PWM_Type *pwm = NRF_PWM0;
 
     pwm->ENABLE = PWM_ENABLE_ENABLE_Disabled;
-    pwm->PSEL.OUT[0] = cfg->psel;
-    pwm->PSEL.OUT[1] = PWM_PSEL_OUT_CONNECT_Msk;
-    pwm->PSEL.OUT[2] = PWM_PSEL_OUT_CONNECT_Msk;
-    pwm->PSEL.OUT[3] = PWM_PSEL_OUT_CONNECT_Msk;
-
     pwm->MODE = PWM_MODE_UPDOWN_Up;
     pwm->PRESCALER = PWM_PRESCALER_PRESCALER_DIV_1;
     pwm->COUNTERTOP = WS2812_PWM_TOP;
@@ -92,21 +98,19 @@ static int ws2812_nrf_pwm_update_rgb(const struct device *dev,
     pwm->SEQ[0].ENDDELAY = 0UL;
     pwm->SHORTS = 0UL;
 
-    pwm->EVENTS_SEQEND[0] = 0UL;
-    pwm->EVENTS_STOPPED = 0UL;
+    pwm->PSEL.OUT[0] = cfg->psel;
+    pwm->PSEL.OUT[1] = PWM_PSEL_OUT_CONNECT_Msk;
+    pwm->PSEL.OUT[2] = PWM_PSEL_OUT_CONNECT_Msk;
+    pwm->PSEL.OUT[3] = PWM_PSEL_OUT_CONNECT_Msk;
+
     pwm->ENABLE = PWM_ENABLE_ENABLE_Enabled;
+    pwm->EVENTS_SEQEND[0] = 0UL;
     pwm->TASKS_SEQSTART[0] = 1UL;
 
     uint32_t guard = 200000U;
     while ((pwm->EVENTS_SEQEND[0] == 0UL) && (--guard > 0U)) {
     }
     pwm->EVENTS_SEQEND[0] = 0UL;
-
-    pwm->TASKS_STOP = 1UL;
-    guard = 20000U;
-    while ((pwm->EVENTS_STOPPED == 0UL) && (--guard > 0U)) {
-    }
-    pwm->EVENTS_STOPPED = 0UL;
 
     pwm->ENABLE = PWM_ENABLE_ENABLE_Disabled;
     pwm->PSEL.OUT[0] = PWM_PSEL_OUT_CONNECT_Msk;
@@ -133,7 +137,15 @@ static int ws2812_nrf_pwm_init(const struct device *dev)
         return -ENODEV;
     }
 
-    return gpio_pin_configure_dt(&cfg->in_gpio, GPIO_OUTPUT_LOW);
+    int rc = gpio_pin_configure_dt(&cfg->in_gpio, GPIO_OUTPUT_LOW | NRF_GPIO_DRIVE_H0H1);
+    nrf_gpio_pin_clear(cfg->psel);
+    nrf_gpio_cfg(cfg->psel,
+                 NRF_GPIO_PIN_DIR_OUTPUT,
+                 NRF_GPIO_PIN_INPUT_DISCONNECT,
+                 NRF_GPIO_PIN_NOPULL,
+                 NRF_GPIO_PIN_H0H1,
+                 NRF_GPIO_PIN_NOSENSE);
+    return rc;
 }
 
 static const struct led_strip_driver_api ws2812_nrf_pwm_api = {

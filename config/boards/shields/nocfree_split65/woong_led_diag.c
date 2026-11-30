@@ -49,6 +49,11 @@ static void diag_led_handler(struct k_work *work)
 {
     ARG_UNUSED(work);
 
+    const struct device *ep = DEVICE_DT_GET(DT_INST(0, zmk_ext_power_generic));
+    if (device_is_ready(ep) && ext_power_get(ep) <= 0) {
+        (void)ext_power_enable(ep);
+    }
+
     if (device_is_ready(diag_strip)) {
         struct led_rgb px[3] = {
             diag_colors[diag_step],
