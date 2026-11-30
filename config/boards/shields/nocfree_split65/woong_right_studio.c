@@ -27,6 +27,9 @@
 #include <lvgl.h>
 
 #include <zmk/display.h>
+#include <zmk/activity.h>
+#include <zmk/event_manager.h>
+#include <zmk/events/activity_state_changed.h>
 #include <zmk/battery.h>
 #include <zmk/usb.h>
 #include <zmk/rgb_underglow.h>
@@ -48,7 +51,8 @@ struct rx_item {
     uint8_t payload[WOONG_PAYLOAD_LEN];
 };
 
-K_MSGQ_DEFINE(right_rx_q, sizeof(struct rx_item), 16, 4);
+K_MSGQ_DEFINE(right_rx_q, sizeof(struct rx_item), 24, 4);
+K_MUTEX_DEFINE(album_mutex);
 
 static const uint8_t woong_hid_report_desc[] = {
     0x06, 0x60, 0xFF, /* Usage Page (0xFF60) */
@@ -108,7 +112,7 @@ static uint32_t star_tick;
 
 /* Streaming upload state */
 static bool upload_active;
-static struct woong_album_header pending_hdr;
+static struct woong_album_header pending_hdr __aligned(4);
 static uint32_t upload_written;
 static uint32_t upload_erased_until;
 static uint8_t page_buf[256] __aligned(4);
@@ -164,7 +168,8 @@ static void render_default_starfield(void)
     }
 }
 
-static void render_album_frame(uint16_t idx)
+/* Caller must hold album_mutex */
+static void render_album_frame_locked(uint16_t idx)
 {
     const uint8_t *data = ALBUM_XIP_BASE + ALBUM_DATA_OFFSET;
 
@@ -193,7 +198,8 @@ static void check_album_on_boot(void)
     const struct woong_album_header *hdr = (const struct woong_album_header *)ALBUM_XIP_BASE;
 
     if (hdr->magic != WOONG_ALBUM_MAGIC || hdr->payload_len == 0U ||
-        hdr->payload_len > ALBUM_MAX_DATA || hdr->frame_count == 0U) {
+        hdr->payload_len > ALBUM_MAX_DATA || hdr->frame_count == 0U ||
+        (hdr->format != WOONG_FMT_RGB565 && hdr->format != WOONG_FMT_PAL8)) {
         album_valid = false;
         return;
     }
@@ -241,11 +247,20 @@ static void apply_widget_style(lv_obj_t *lbl, const struct woong_widget_item *it
 static void ui_refresh_handler(struct k_work *work)
 {
     ARG_UNUSED(work);
-    uint32_t next_ms = 250U;
 
+    /* Pause frame decoding while display is blanked on idle/sleep to save LiPo battery */
+    if (zmk_activity_get_state() != ZMK_ACTIVITY_ACTIVE) {
+        return;
+    }
+
+    uint32_t next_ms = 350U;
+    struct woong_widget_cfg w_snap;
+
+    k_mutex_lock(&album_mutex, K_FOREVER);
+    w_snap = widget_cfg;
     if (bg_img_obj != NULL) {
         if (album_valid && active_hdr.frame_count > 0U) {
-            render_album_frame(anim_frame_idx);
+            render_album_frame_locked(anim_frame_idx);
             anim_frame_idx = (uint16_t)((anim_frame_idx + 1U) % active_hdr.frame_count);
             next_ms = CLAMP(active_hdr.frame_ms, 40U, 2000U);
         } else {
@@ -253,6 +268,10 @@ static void ui_refresh_handler(struct k_work *work)
             render_default_starfield();
             next_ms = 350U;
         }
+    }
+    k_mutex_unlock(&album_mutex);
+
+    if (bg_img_obj != NULL) {
         lv_obj_invalidate(bg_img_obj);
     }
 
@@ -262,13 +281,13 @@ static void ui_refresh_handler(struct k_work *work)
         bool usb_pwr = zmk_usb_is_powered();
         snprintf(buf, sizeof(buf), "%s%u%%", usb_pwr ? LV_SYMBOL_CHARGE : "", soc);
         lv_label_set_text(lbl_bat, buf);
-        apply_widget_style(lbl_bat, &widget_cfg.bat);
+        apply_widget_style(lbl_bat, &w_snap.bat);
     }
 
     if (lbl_ble != NULL) {
         bool conn = zmk_split_bt_peripheral_is_connected();
         lv_label_set_text(lbl_ble, conn ? (LV_SYMBOL_WIFI " OK") : (LV_SYMBOL_WIFI " --"));
-        apply_widget_style(lbl_ble, &widget_cfg.ble);
+        apply_widget_style(lbl_ble, &w_snap.ble);
     }
 
     if (lbl_layer != NULL) {
@@ -277,24 +296,40 @@ static void ui_refresh_handler(struct k_work *work)
                              ? layer_names[active_layer_idx]
                              : "L?";
         lv_label_set_text(lbl_layer, nm);
-        apply_widget_style(lbl_layer, &widget_cfg.layer);
+        apply_widget_style(lbl_layer, &w_snap.layer);
     }
 
     k_work_schedule_for_queue(zmk_display_work_q(), &ui_refresh_work, K_MSEC(next_ms));
 }
 
+static int right_activity_listener(const zmk_event_t *eh)
+{
+    const struct zmk_activity_state_changed *ev = as_zmk_activity_state_changed(eh);
+    if (ev != NULL && ev->state == ZMK_ACTIVITY_ACTIVE && bg_img_obj != NULL) {
+        k_work_reschedule_for_queue(zmk_display_work_q(), &ui_refresh_work, K_NO_WAIT);
+    }
+    return ZMK_EV_EVENT_BUBBLE;
+}
+
+ZMK_LISTENER(woong_right_activity, right_activity_listener);
+ZMK_SUBSCRIPTION(woong_right_activity, zmk_activity_state_changed);
+
 lv_obj_t *zmk_display_status_screen(void)
 {
     lv_obj_t *scr = lv_obj_create(NULL);
+    lv_obj_clear_flag(scr, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_style_bg_color(scr, lv_color_black(), 0);
     lv_obj_set_style_bg_opa(scr, LV_OPA_COVER, 0);
 
+    k_mutex_lock(&album_mutex, K_FOREVER);
     check_album_on_boot();
     if (album_valid) {
-        render_album_frame(0U);
+        render_album_frame_locked(0U);
     } else {
         render_default_starfield();
     }
+    struct woong_widget_cfg w_snap = widget_cfg;
+    k_mutex_unlock(&album_mutex);
 
     bg_img_obj = lv_img_create(scr);
     lv_img_set_src(bg_img_obj, &lcd_bg_dsc);
@@ -304,9 +339,9 @@ lv_obj_t *zmk_display_status_screen(void)
     lbl_ble = lv_label_create(scr);
     lbl_layer = lv_label_create(scr);
 
-    apply_widget_style(lbl_bat, &widget_cfg.bat);
-    apply_widget_style(lbl_ble, &widget_cfg.ble);
-    apply_widget_style(lbl_layer, &widget_cfg.layer);
+    apply_widget_style(lbl_bat, &w_snap.bat);
+    apply_widget_style(lbl_ble, &w_snap.ble);
+    apply_widget_style(lbl_layer, &w_snap.layer);
 
     k_work_init_delayable(&ui_refresh_work, ui_refresh_handler);
     k_work_schedule_for_queue(zmk_display_work_q(), &ui_refresh_work, K_MSEC(100));
@@ -323,8 +358,15 @@ static int woong_right_settings_set(const char *name, size_t len, settings_read_
         if (len != sizeof(widget_cfg)) {
             return -EINVAL;
         }
-        int rc = read_cb(cb_arg, &widget_cfg, sizeof(widget_cfg));
-        return (rc >= 0) ? 0 : rc;
+        struct woong_widget_cfg tmp;
+        int rc = read_cb(cb_arg, &tmp, sizeof(tmp));
+        if (rc >= 0) {
+            k_mutex_lock(&album_mutex, K_FOREVER);
+            widget_cfg = tmp;
+            k_mutex_unlock(&album_mutex);
+            return 0;
+        }
+        return rc;
     }
     return -ENOENT;
 }
@@ -334,7 +376,11 @@ SETTINGS_STATIC_HANDLER_DEFINE(woong_right, "woong", NULL, woong_right_settings_
 static void save_widgets_handler(struct k_work *work)
 {
     ARG_UNUSED(work);
-    settings_save_one("woong/widgets", &widget_cfg, sizeof(widget_cfg));
+    struct woong_widget_cfg snap;
+    k_mutex_lock(&album_mutex, K_FOREVER);
+    snap = widget_cfg;
+    k_mutex_unlock(&album_mutex);
+    settings_save_one("woong/widgets", &snap, sizeof(snap));
 }
 
 /* BLE GATT Sync Service on Right Peripheral */
@@ -379,13 +425,14 @@ static void send_reply(uint8_t src, const uint8_t *resp63)
         uint8_t pkt[WOONG_REPORT_LEN];
         pkt[0] = WOONG_REPORT_ID;
         memcpy(&pkt[1], resp63, WOONG_PAYLOAD_LEN);
-        if (k_sem_take(&right_hid_sem, K_MSEC(30)) == 0) {
-            if (hid_int_ep_write(right_hid_dev, pkt, sizeof(pkt), NULL) != 0) {
-                k_sem_give(&right_hid_sem);
-            }
+        /* Recover gracefully if USB was unplugged/replugged on battery power */
+        bool took = (k_sem_take(&right_hid_sem, K_MSEC(20)) == 0);
+        if (hid_int_ep_write(right_hid_dev, pkt, sizeof(pkt), NULL) != 0 && took) {
+            k_sem_give(&right_hid_sem);
         }
     } else if (src == SRC_BLE) {
-        bt_gatt_notify(NULL, &woong_sync_svc.attrs[3], resp63, WOONG_PAYLOAD_LEN);
+        bt_gatt_notify_uuid(NULL, &sync_ack_uuid.uuid, woong_sync_svc.attrs, resp63,
+                            WOONG_PAYLOAD_LEN);
     }
 }
 
@@ -432,8 +479,10 @@ static void process_packet(uint8_t src, const uint8_t *p)
         resp[1] = op;
         resp[2] = zmk_battery_state_of_charge();
         resp[3] = zmk_split_bt_peripheral_is_connected() ? 1U : 0U;
+        k_mutex_lock(&album_mutex, K_FOREVER);
         resp[4] = album_valid ? 1U : 0U;
         memcpy(&resp[5], &widget_cfg, sizeof(widget_cfg));
+        k_mutex_unlock(&album_mutex);
         send_reply(src, resp);
         break;
 
@@ -468,20 +517,28 @@ static void process_packet(uint8_t src, const uint8_t *p)
         } else if (sub == 6U) {
             zmk_rgb_underglow_change_brt(1);
         }
-        resp[0] = WOONG_OP_ACK;
-        resp[1] = op;
-        send_reply(src, resp);
+        if ((p[7] & WOONG_RGB_FLAG_NO_ACK) == 0U) {
+            resp[0] = WOONG_OP_ACK;
+            resp[1] = op;
+            send_reply(src, resp);
+        }
         break;
     }
 
-    case WOONG_OP_SET_WIDGETS:
-        memcpy(&widget_cfg, &p[1], sizeof(widget_cfg));
-        widget_cfg.bat.x   = MIN(widget_cfg.bat.x, 72U);
-        widget_cfg.bat.y   = MIN(widget_cfg.bat.y, 148U);
-        widget_cfg.ble.x   = MIN(widget_cfg.ble.x, 72U);
-        widget_cfg.ble.y   = MIN(widget_cfg.ble.y, 148U);
-        widget_cfg.layer.x = MIN(widget_cfg.layer.x, 72U);
-        widget_cfg.layer.y = MIN(widget_cfg.layer.y, 148U);
+    case WOONG_OP_SET_WIDGETS: {
+        struct woong_widget_cfg tmp;
+        memcpy(&tmp, &p[1], sizeof(tmp));
+        tmp.bat.x   = MIN(tmp.bat.x, 72U);
+        tmp.bat.y   = MIN(tmp.bat.y, 148U);
+        tmp.ble.x   = MIN(tmp.ble.x, 72U);
+        tmp.ble.y   = MIN(tmp.ble.y, 148U);
+        tmp.layer.x = MIN(tmp.layer.x, 72U);
+        tmp.layer.y = MIN(tmp.layer.y, 148U);
+
+        k_mutex_lock(&album_mutex, K_FOREVER);
+        widget_cfg = tmp;
+        k_mutex_unlock(&album_mutex);
+
         k_work_reschedule(&save_widgets_work, K_MSEC(100));
         if (bg_img_obj != NULL) {
             k_work_reschedule_for_queue(zmk_display_work_q(), &ui_refresh_work, K_NO_WAIT);
@@ -490,6 +547,37 @@ static void process_packet(uint8_t src, const uint8_t *p)
         resp[1] = op;
         send_reply(src, resp);
         break;
+    }
+
+    case WOONG_OP_MEDIA_CLEAR: {
+        const struct flash_area *fa;
+        if (flash_area_open(ALBUM_PART_ID, &fa) != 0) {
+            resp[0] = WOONG_OP_ERR;
+            resp[1] = op;
+            send_reply(src, resp);
+            break;
+        }
+        k_mutex_lock(&album_mutex, K_FOREVER);
+        album_valid = false;
+        upload_active = false;
+        int er = flash_area_erase(fa, 0U, ALBUM_SECTOR_SIZE);
+        k_mutex_unlock(&album_mutex);
+        flash_area_close(fa);
+
+        if (er != 0) {
+            resp[0] = WOONG_OP_ERR;
+            resp[1] = op;
+            send_reply(src, resp);
+            break;
+        }
+        if (bg_img_obj != NULL) {
+            k_work_reschedule_for_queue(zmk_display_work_q(), &ui_refresh_work, K_NO_WAIT);
+        }
+        resp[0] = WOONG_OP_ACK;
+        resp[1] = op;
+        send_reply(src, resp);
+        break;
+    }
 
     case WOONG_OP_MEDIA_START: {
         uint32_t total_len = sys_get_le32(&p[1]);
@@ -516,9 +604,12 @@ static void process_packet(uint8_t src, const uint8_t *p)
             break;
         }
 
+        k_mutex_lock(&album_mutex, K_FOREVER);
         album_valid = false;
         int er = flash_area_erase(fa, 0U, ALBUM_SECTOR_SIZE);
+        k_mutex_unlock(&album_mutex);
         flash_area_close(fa);
+
         if (er != 0) {
             resp[0] = WOONG_OP_ERR;
             resp[1] = op;
@@ -548,7 +639,9 @@ static void process_packet(uint8_t src, const uint8_t *p)
 
     case WOONG_OP_MEDIA_CHUNK: {
         uint16_t seq = sys_get_le16(&p[1]);
-        uint8_t clen = p[3];
+        bool want_ack = ((p[3] & WOONG_CHUNK_NO_ACK) == 0U);
+        uint8_t clen = (uint8_t)(p[3] & ~WOONG_CHUNK_NO_ACK);
+
         if (!upload_active || clen == 0U || clen > 56U ||
             (upload_written + page_fill + clen) > pending_hdr.payload_len) {
             resp[0] = WOONG_OP_ERR;
@@ -592,10 +685,12 @@ static void process_packet(uint8_t src, const uint8_t *p)
             break;
         }
 
-        resp[0] = WOONG_OP_ACK;
-        resp[1] = op;
-        sys_put_le16(seq, &resp[2]);
-        send_reply(src, resp);
+        if (want_ack) {
+            resp[0] = WOONG_OP_ACK;
+            resp[1] = op;
+            sys_put_le16(seq, &resp[2]);
+            send_reply(src, resp);
+        }
         break;
     }
 
@@ -641,7 +736,12 @@ static void process_packet(uint8_t src, const uint8_t *p)
             break;
         }
 
-        rc = flash_area_write(fa, 0U, &pending_hdr, sizeof(pending_hdr));
+        /* Write metadata [4..31] FIRST, then commit 4-byte magic word at offset 0 LAST */
+        const uint8_t *hdr_bytes = (const uint8_t *)&pending_hdr;
+        rc = flash_area_write(fa, 4U, hdr_bytes + 4U, sizeof(pending_hdr) - 4U);
+        if (rc == 0) {
+            rc = flash_area_write(fa, 0U, &pending_hdr.magic, sizeof(pending_hdr.magic));
+        }
         flash_area_close(fa);
         upload_active = false;
 
@@ -653,9 +753,12 @@ static void process_packet(uint8_t src, const uint8_t *p)
             break;
         }
 
+        k_mutex_lock(&album_mutex, K_FOREVER);
         active_hdr = pending_hdr;
         anim_frame_idx = 0U;
         album_valid = true;
+        k_mutex_unlock(&album_mutex);
+
         if (bg_img_obj != NULL) {
             k_work_reschedule_for_queue(zmk_display_work_q(), &ui_refresh_work, K_NO_WAIT);
         }

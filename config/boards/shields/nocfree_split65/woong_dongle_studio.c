@@ -4,10 +4,10 @@
  * Woong Studio Dongle Central Engine:
  * - Vendor Raw WebHID on HID_1 (Usage Page 0xFF60, PID 0x615E) alongside ZMK Studio WebSerial
  * - 16-slot NVS-backed Dynamic 2-Key Combo Engine (pre-populated Slot 0: N[64] + M[65] = B/ㅠ)
- * - BLE GATT Sync Client discovering Right Peripheral's Woong Sync Service to relay:
+ * - Per-connection BLE GATT Sync Client (247B MTU exchange -> Woong Sync Service discovery) to relay:
  *   (a) Active layer changes (Base / Fn)
  *   (b) Keyboard Fn+RGB & Studio RGB commands to Right 3-pixel LED bar
- *   (c) Wireless widget layout & chunked LCD GIF/image uploads with ACK flow control
+ *   (c) Wireless widget layout & windowed LCD GIF/image uploads with ACK flow control
  */
 
 #include <zephyr/kernel.h>
@@ -20,6 +20,7 @@
 #include <zephyr/bluetooth/conn.h>
 #include <zephyr/bluetooth/gatt.h>
 #include <zephyr/bluetooth/uuid.h>
+#include <zephyr/sys/atomic.h>
 #include <zephyr/sys/byteorder.h>
 #include <zephyr/sys/util.h>
 
@@ -36,9 +37,10 @@
 #include "woong_proto.h"
 
 /* Matrix positions in nocfree_split65.dtsi: N = 64, M = 65; HID Key B = 0x05 */
-#define POS_KEY_N 64U
-#define POS_KEY_M 65U
-#define HID_KEY_B 0x05U
+#define POS_KEY_N    64U
+#define POS_KEY_M    65U
+#define HID_KEY_B    0x05U
+#define NUM_POS_KEYS 82U
 
 static int forward_to_right_ble(const uint8_t *pkt, size_t len);
 
@@ -64,9 +66,11 @@ static const uint8_t dongle_hid_report_desc[] = {
 
 static const struct device *dongle_hid_dev;
 static K_SEM_DEFINE(dongle_hid_sem, 1, 1);
-K_MSGQ_DEFINE(dongle_rx_q, WOONG_PAYLOAD_LEN, 16, 4);
+K_MSGQ_DEFINE(dongle_rx_q, WOONG_PAYLOAD_LEN, 24, 4);
+K_MSGQ_DEFINE(dongle_tx_q, WOONG_PAYLOAD_LEN, 16, 4);
 
 static struct k_work dongle_rx_work;
+static struct k_work dongle_tx_work;
 static struct k_work_delayable save_combos_work;
 
 /* ==================== 1. Dynamic 16-Slot 2-Key Combo Engine ==================== */
@@ -91,17 +95,37 @@ static bool active_combo_latched;
 static uint16_t latched_usage;
 static uint8_t latched_k1;
 static uint8_t latched_k2;
-static bool k1_down;
-static bool k2_down;
+static uint32_t swallow_up_mask[3]; /* 96-bit bitmap covering all 82 positions */
+
+static inline void mark_swallow_up(uint32_t pos)
+{
+    if (pos < 96U) {
+        swallow_up_mask[pos >> 5] |= BIT(pos & 31U);
+    }
+}
+
+static inline bool test_and_clear_swallow_up(uint32_t pos)
+{
+    if (pos >= 96U) {
+        return false;
+    }
+    uint32_t bit = BIT(pos & 31U);
+    if ((swallow_up_mask[pos >> 5] & bit) != 0U) {
+        swallow_up_mask[pos >> 5] &= ~bit;
+        return true;
+    }
+    return false;
+}
 
 static bool is_combo_candidate(uint32_t pos, uint8_t layer, uint16_t *max_to_ms)
 {
     bool found = false;
-    uint16_t max_ms = 35U;
+    uint16_t max_ms = 15U;
 
     for (size_t i = 0; i < WOONG_MAX_COMBOS; i++) {
         const struct woong_combo_entry *c = &combo_table[i];
-        if (!c->enabled) {
+        if (!c->enabled || c->key1 == c->key2 ||
+            c->key1 >= NUM_POS_KEYS || c->key2 >= NUM_POS_KEYS) {
             continue;
         }
         if ((c->layer_mask & BIT(layer)) == 0U) {
@@ -123,7 +147,8 @@ static const struct woong_combo_entry *match_combo_pair(uint32_t p1, uint32_t p2
 {
     for (size_t i = 0; i < WOONG_MAX_COMBOS; i++) {
         const struct woong_combo_entry *c = &combo_table[i];
-        if (!c->enabled) {
+        if (!c->enabled || c->key1 == c->key2 ||
+            c->key1 >= NUM_POS_KEYS || c->key2 >= NUM_POS_KEYS) {
             continue;
         }
         if ((c->layer_mask & BIT(layer)) == 0U) {
@@ -174,38 +199,17 @@ static int woong_combo_pos_listener(const zmk_event_t *eh)
             rgb_sub = 4U;
         }
         if (rgb_sub != 0xFFU) {
-            uint8_t rpkt[8] = { WOONG_OP_SET_RGB, rgb_sub, 0, 0, 0, 0, 0, 2U };
+            uint8_t rpkt[8] = { WOONG_OP_SET_RGB, rgb_sub, 0, 0, 0, 0, 0,
+                                (uint8_t)(2U | WOONG_RGB_FLAG_NO_ACK) };
             (void)forward_to_right_ble(rpkt, sizeof(rpkt));
         }
     }
 
-    if (active_combo_latched) {
-        if (!ev->state && (pos == latched_k1 || pos == latched_k2)) {
-            if (pos == latched_k1) {
-                k1_down = false;
-            }
-            if (pos == latched_k2) {
-                k2_down = false;
-            }
-            if (!k1_down || !k2_down) {
-                raise_zmk_keycode_state_changed_from_encoded(latched_usage, false, k_uptime_get());
-                active_combo_latched = false;
-            }
-            return ZMK_EV_EVENT_HANDLED;
-        }
-        if (!ev->state && (pos == latched_k1 || pos == latched_k2)) {
-            return ZMK_EV_EVENT_HANDLED;
-        }
-    }
-
-    /* Swallow the trailing keyup of the surviving chord key after combo already released */
-    if (!ev->state && !active_combo_latched &&
-        ((k1_down && pos == latched_k1) || (k2_down && pos == latched_k2))) {
-        if (pos == latched_k1) {
-            k1_down = false;
-        }
-        if (pos == latched_k2) {
-            k2_down = false;
+    /* Handle key release of any chord key (whether combo is still latched or already released) */
+    if (!ev->state && test_and_clear_swallow_up(pos)) {
+        if (active_combo_latched && (pos == latched_k1 || pos == latched_k2)) {
+            raise_zmk_keycode_state_changed_from_encoded(latched_usage, false, k_uptime_get());
+            active_combo_latched = false;
         }
         return ZMK_EV_EVENT_HANDLED;
     }
@@ -223,20 +227,23 @@ static int woong_combo_pos_listener(const zmk_event_t *eh)
             const struct woong_combo_entry *matched = match_combo_pair(held_pos, pos, top_layer);
             if (matched != NULL) {
                 pending_hold_active = false;
+                if (active_combo_latched) {
+                    raise_zmk_keycode_state_changed_from_encoded(latched_usage, false,
+                                                                 k_uptime_get());
+                }
                 active_combo_latched = true;
                 latched_usage = matched->hid_usage;
                 latched_k1 = (uint8_t)held_pos;
                 latched_k2 = (uint8_t)pos;
-                k1_down = true;
-                k2_down = true;
+                mark_swallow_up(held_pos);
+                mark_swallow_up(pos);
                 raise_zmk_keycode_state_changed_from_encoded(latched_usage, true, k_uptime_get());
                 return ZMK_EV_EVENT_HANDLED;
             }
         }
 
-        /* Different key arrived -> flush held key first in exact order, then bubble current event */
+        /* Non-partner event arrived -> flush held key first, then fall through so rollover works! */
         flush_held_key();
-        return ZMK_EV_EVENT_BUBBLE;
     }
 
     if (ev->state) {
@@ -256,31 +263,52 @@ static int woong_combo_pos_listener(const zmk_event_t *eh)
 ZMK_LISTENER(woong_dyn_combo, woong_combo_pos_listener);
 ZMK_SUBSCRIPTION(woong_dyn_combo, zmk_position_state_changed);
 
-/* ==================== 2. BLE GATT Sync Client (Dongle -> Right) ==================== */
+/* ==================== 2. Per-Connection BLE GATT Sync Client (Dongle -> Right) ==================== */
 
 static struct bt_uuid_128 sync_svc_uuid = BT_UUID_INIT_128(WOONG_SYNC_SVC_UUID_VAL);
 static struct bt_uuid_128 sync_cmd_uuid = BT_UUID_INIT_128(WOONG_SYNC_CMD_UUID_VAL);
 static struct bt_uuid_128 sync_ack_uuid = BT_UUID_INIT_128(WOONG_SYNC_ACK_UUID_VAL);
 
+struct conn_sync_ctx {
+    struct bt_gatt_exchange_params mtu_params;
+    struct bt_gatt_discover_params disc_params;
+    struct bt_gatt_subscribe_params sub_params;
+    uint16_t svc_start;
+    uint16_t svc_end;
+    uint16_t cmd_handle;
+    uint16_t ack_val_handle;
+    uint8_t phase;
+};
+
+static struct conn_sync_ctx conn_ctxs[CONFIG_BT_MAX_CONN];
 static struct bt_conn *right_conn;
 static uint16_t right_cmd_handle;
-static uint16_t right_ack_val_handle;
-static struct bt_gatt_discover_params disc_params;
-static struct bt_gatt_subscribe_params sub_params;
-static uint8_t disc_phase;
-static uint16_t svc_start_handle;
-static uint16_t svc_end_handle;
 
-static void send_usb_reply(const uint8_t *resp63)
+static void queue_usb_reply(const uint8_t *resp63)
 {
     if (dongle_hid_dev == NULL) {
         return;
     }
-    uint8_t pkt[WOONG_REPORT_LEN];
-    pkt[0] = WOONG_REPORT_ID;
-    memcpy(&pkt[1], resp63, WOONG_PAYLOAD_LEN);
-    if (k_sem_take(&dongle_hid_sem, K_MSEC(30)) == 0) {
-        if (hid_int_ep_write(dongle_hid_dev, pkt, sizeof(pkt), NULL) != 0) {
+    if (k_msgq_put(&dongle_tx_q, resp63, K_NO_WAIT) == 0) {
+        k_work_submit(&dongle_tx_work);
+    }
+}
+
+static void dongle_tx_work_handler(struct k_work *work)
+{
+    ARG_UNUSED(work);
+    uint8_t resp63[WOONG_PAYLOAD_LEN];
+
+    while (k_msgq_get(&dongle_tx_q, resp63, K_NO_WAIT) == 0) {
+        if (dongle_hid_dev == NULL) {
+            continue;
+        }
+        uint8_t pkt[WOONG_REPORT_LEN];
+        pkt[0] = WOONG_REPORT_ID;
+        memcpy(&pkt[1], resp63, WOONG_PAYLOAD_LEN);
+
+        bool took = (k_sem_take(&dongle_hid_sem, K_MSEC(20)) == 0);
+        if (hid_int_ep_write(dongle_hid_dev, pkt, sizeof(pkt), NULL) != 0 && took) {
             k_sem_give(&dongle_hid_sem);
         }
     }
@@ -297,78 +325,84 @@ static uint8_t right_ack_notify_cb(struct bt_conn *conn, struct bt_gatt_subscrib
     uint8_t resp[WOONG_PAYLOAD_LEN];
     memset(resp, 0, sizeof(resp));
     memcpy(resp, data, MIN(length, WOONG_PAYLOAD_LEN));
-    send_usb_reply(resp);
+    queue_usb_reply(resp);
     return BT_GATT_ITER_CONTINUE;
 }
 
 static uint8_t gatt_discover_cb(struct bt_conn *conn, const struct bt_gatt_attr *attr,
                                 struct bt_gatt_discover_params *params)
 {
-    if (attr == NULL) {
+    ARG_UNUSED(params);
+    uint8_t idx = bt_conn_index(conn);
+    if (idx >= CONFIG_BT_MAX_CONN || attr == NULL) {
         return BT_GATT_ITER_STOP;
     }
+    struct conn_sync_ctx *ctx = &conn_ctxs[idx];
 
-    if (disc_phase == 0U) {
+    if (ctx->phase == 0U) {
         const struct bt_gatt_service_val *svc = attr->user_data;
-        svc_start_handle = attr->handle + 1U;
-        svc_end_handle = svc->end_handle;
+        ctx->svc_start = attr->handle + 1U;
+        ctx->svc_end = svc->end_handle;
 
-        disc_phase = 1U;
-        memset(&disc_params, 0, sizeof(disc_params));
-        disc_params.uuid = &sync_cmd_uuid.uuid;
-        disc_params.func = gatt_discover_cb;
-        disc_params.start_handle = svc_start_handle;
-        disc_params.end_handle = svc_end_handle;
-        disc_params.type = BT_GATT_DISCOVER_CHARACTERISTIC;
-        bt_gatt_discover(conn, &disc_params);
+        ctx->phase = 1U;
+        memset(&ctx->disc_params, 0, sizeof(ctx->disc_params));
+        ctx->disc_params.uuid = &sync_cmd_uuid.uuid;
+        ctx->disc_params.func = gatt_discover_cb;
+        ctx->disc_params.start_handle = ctx->svc_start;
+        ctx->disc_params.end_handle = ctx->svc_end;
+        ctx->disc_params.type = BT_GATT_DISCOVER_CHARACTERISTIC;
+        bt_gatt_discover(conn, &ctx->disc_params);
         return BT_GATT_ITER_STOP;
     }
 
-    if (disc_phase == 1U) {
+    if (ctx->phase == 1U) {
         const struct bt_gatt_chrc *chrc = attr->user_data;
-        right_cmd_handle = chrc->value_handle;
+        ctx->cmd_handle = chrc->value_handle;
+
+        ctx->phase = 2U;
+        memset(&ctx->disc_params, 0, sizeof(ctx->disc_params));
+        ctx->disc_params.uuid = &sync_ack_uuid.uuid;
+        ctx->disc_params.func = gatt_discover_cb;
+        ctx->disc_params.start_handle = ctx->svc_start;
+        ctx->disc_params.end_handle = ctx->svc_end;
+        ctx->disc_params.type = BT_GATT_DISCOVER_CHARACTERISTIC;
+        bt_gatt_discover(conn, &ctx->disc_params);
+        return BT_GATT_ITER_STOP;
+    }
+
+    if (ctx->phase == 2U) {
+        const struct bt_gatt_chrc *chrc = attr->user_data;
+        ctx->ack_val_handle = chrc->value_handle;
+
+        ctx->phase = 3U;
+        memset(&ctx->disc_params, 0, sizeof(ctx->disc_params));
+        ctx->disc_params.uuid = BT_UUID_GATT_CCC;
+        ctx->disc_params.func = gatt_discover_cb;
+        ctx->disc_params.start_handle = ctx->ack_val_handle + 1U;
+        ctx->disc_params.end_handle = ctx->svc_end;
+        ctx->disc_params.type = BT_GATT_DISCOVER_DESCRIPTOR;
+        bt_gatt_discover(conn, &ctx->disc_params);
+        return BT_GATT_ITER_STOP;
+    }
+
+    if (ctx->phase == 3U) {
+        memset(&ctx->sub_params, 0, sizeof(ctx->sub_params));
+        ctx->sub_params.notify = right_ack_notify_cb;
+        ctx->sub_params.value = BT_GATT_CCC_NOTIFY;
+        ctx->sub_params.value_handle = ctx->ack_val_handle;
+        ctx->sub_params.ccc_handle = attr->handle;
+        atomic_set_bit(ctx->sub_params.flags, BT_GATT_SUBSCRIBE_FLAG_VOLATILE);
+        bt_gatt_subscribe(conn, &ctx->sub_params);
+
         if (right_conn != NULL && right_conn != conn) {
             bt_conn_unref(right_conn);
         }
         if (right_conn != conn) {
             right_conn = bt_conn_ref(conn);
         }
+        right_cmd_handle = ctx->cmd_handle;
 
-        disc_phase = 2U;
-        memset(&disc_params, 0, sizeof(disc_params));
-        disc_params.uuid = &sync_ack_uuid.uuid;
-        disc_params.func = gatt_discover_cb;
-        disc_params.start_handle = svc_start_handle;
-        disc_params.end_handle = svc_end_handle;
-        disc_params.type = BT_GATT_DISCOVER_CHARACTERISTIC;
-        bt_gatt_discover(conn, &disc_params);
-        return BT_GATT_ITER_STOP;
-    }
-
-    if (disc_phase == 2U) {
-        const struct bt_gatt_chrc *chrc = attr->user_data;
-        right_ack_val_handle = chrc->value_handle;
-
-        disc_phase = 3U;
-        memset(&disc_params, 0, sizeof(disc_params));
-        disc_params.uuid = BT_UUID_GATT_CCC;
-        disc_params.func = gatt_discover_cb;
-        disc_params.start_handle = right_ack_val_handle + 1U;
-        disc_params.end_handle = svc_end_handle;
-        disc_params.type = BT_GATT_DISCOVER_DESCRIPTOR;
-        bt_gatt_discover(conn, &disc_params);
-        return BT_GATT_ITER_STOP;
-    }
-
-    if (disc_phase == 3U) {
-        memset(&sub_params, 0, sizeof(sub_params));
-        sub_params.notify = right_ack_notify_cb;
-        sub_params.value = BT_GATT_CCC_NOTIFY;
-        sub_params.value_handle = right_ack_val_handle;
-        sub_params.ccc_handle = attr->handle;
-        bt_gatt_subscribe(conn, &sub_params);
-
-        /* Sync initial active layer right after connecting */
+        /* Sync initial active layer right after MTU + GATT discovery complete */
         uint8_t pkt[4] = { WOONG_OP_SET_LAYER, zmk_keymap_highest_layer_active(), 0, 0 };
         bt_gatt_write_without_response(conn, right_cmd_handle, pkt, sizeof(pkt), false);
         return BT_GATT_ITER_STOP;
@@ -377,19 +411,51 @@ static uint8_t gatt_discover_cb(struct bt_conn *conn, const struct bt_gatt_attr 
     return BT_GATT_ITER_STOP;
 }
 
+static void start_sync_discovery(struct bt_conn *conn)
+{
+    uint8_t idx = bt_conn_index(conn);
+    if (idx >= CONFIG_BT_MAX_CONN) {
+        return;
+    }
+    struct conn_sync_ctx *ctx = &conn_ctxs[idx];
+    ctx->phase = 0U;
+    ctx->cmd_handle = 0U;
+    ctx->ack_val_handle = 0U;
+    memset(&ctx->disc_params, 0, sizeof(ctx->disc_params));
+    ctx->disc_params.uuid = &sync_svc_uuid.uuid;
+    ctx->disc_params.func = gatt_discover_cb;
+    ctx->disc_params.start_handle = 0x0001U;
+    ctx->disc_params.end_handle = 0xFFFFU;
+    ctx->disc_params.type = BT_GATT_DISCOVER_PRIMARY;
+    bt_gatt_discover(conn, &ctx->disc_params);
+}
+
+static void mtu_exchange_cb(struct bt_conn *conn, uint8_t err,
+                            struct bt_gatt_exchange_params *params)
+{
+    ARG_UNUSED(err);
+    ARG_UNUSED(params);
+    start_sync_discovery(conn);
+}
+
 static void on_bt_connected(struct bt_conn *conn, uint8_t err)
 {
     if (err != 0U) {
         return;
     }
-    disc_phase = 0U;
-    memset(&disc_params, 0, sizeof(disc_params));
-    disc_params.uuid = &sync_svc_uuid.uuid;
-    disc_params.func = gatt_discover_cb;
-    disc_params.start_handle = 0x0001U;
-    disc_params.end_handle = 0xFFFFU;
-    disc_params.type = BT_GATT_DISCOVER_PRIMARY;
-    bt_gatt_discover(conn, &disc_params);
+    struct bt_conn_info info;
+    if (bt_conn_get_info(conn, &info) != 0 || info.role != BT_CONN_ROLE_CENTRAL) {
+        return;
+    }
+    uint8_t idx = bt_conn_index(conn);
+    if (idx >= CONFIG_BT_MAX_CONN) {
+        return;
+    }
+    struct conn_sync_ctx *ctx = &conn_ctxs[idx];
+    ctx->mtu_params.func = mtu_exchange_cb;
+    if (bt_gatt_exchange_mtu(conn, &ctx->mtu_params) != 0) {
+        start_sync_discovery(conn);
+    }
 }
 
 static void on_bt_disconnected(struct bt_conn *conn, uint8_t reason)
@@ -472,6 +538,10 @@ static void apply_local_rgb(const uint8_t *p)
         zmk_rgb_underglow_set_hsb(c);
     } else if (sub == 4U) {
         zmk_rgb_underglow_cycle_effect(1);
+    } else if (sub == 5U) {
+        zmk_rgb_underglow_change_brt(-1);
+    } else if (sub == 6U) {
+        zmk_rgb_underglow_change_brt(1);
     }
 }
 
@@ -491,7 +561,7 @@ static void dongle_rx_work_handler(struct k_work *work)
             resp[1] = op;
             resp[2] = (right_conn != NULL && right_cmd_handle != 0U) ? 1U : 0U;
             resp[3] = zmk_keymap_highest_layer_active();
-            send_usb_reply(resp);
+            queue_usb_reply(resp);
             break;
 
         case WOONG_OP_GET_STATE:
@@ -499,7 +569,7 @@ static void dongle_rx_work_handler(struct k_work *work)
                 resp[0] = WOONG_OP_ERR;
                 resp[1] = op;
                 resp[2] = 0xEEU; /* Right not connected over BLE yet */
-                send_usb_reply(resp);
+                queue_usb_reply(resp);
             }
             break;
 
@@ -514,30 +584,37 @@ static void dongle_rx_work_handler(struct k_work *work)
             if (count > 0U) {
                 memcpy(&resp[4], &combo_table[start], count * sizeof(struct woong_combo_entry));
             }
-            send_usb_reply(resp);
+            queue_usb_reply(resp);
             break;
         }
 
         case WOONG_OP_SET_COMBO: {
             uint8_t slot = p[1];
-            if (slot >= WOONG_MAX_COMBOS) {
+            struct woong_combo_entry next_entry;
+            memcpy(&next_entry, &p[2], sizeof(next_entry));
+
+            if (slot >= WOONG_MAX_COMBOS || next_entry.key1 >= NUM_POS_KEYS ||
+                next_entry.key2 >= NUM_POS_KEYS ||
+                (next_entry.enabled && next_entry.key1 == next_entry.key2)) {
                 resp[0] = WOONG_OP_ERR;
                 resp[1] = op;
-                send_usb_reply(resp);
+                resp[2] = 1U;
+                queue_usb_reply(resp);
                 break;
             }
-            memcpy(&combo_table[slot], &p[2], sizeof(struct woong_combo_entry));
+            next_entry.timeout_ms = CLAMP(next_entry.timeout_ms, 15U, 200U);
+            combo_table[slot] = next_entry;
             k_work_reschedule(&save_combos_work, K_MSEC(100));
             resp[0] = WOONG_OP_ACK;
             resp[1] = op;
             resp[2] = slot;
-            send_usb_reply(resp);
+            queue_usb_reply(resp);
             break;
         }
 
         case WOONG_OP_SET_RGB: {
-            /* p[7]: target mask (1=dongle, 2=right, 3=both; 0 defaults to both) */
-            uint8_t target = p[7] ? p[7] : 3U;
+            /* p[7] & 0x03: target mask (1=dongle, 2=right, 3=both; 0 defaults to both) */
+            uint8_t target = (p[7] & 0x03U) ? (p[7] & 0x03U) : 3U;
             if ((target & 1U) != 0U) {
                 apply_local_rgb(p);
             }
@@ -548,7 +625,7 @@ static void dongle_rx_work_handler(struct k_work *work)
             }
             resp[0] = WOONG_OP_ACK;
             resp[1] = op;
-            send_usb_reply(resp);
+            queue_usb_reply(resp);
             break;
         }
 
@@ -556,11 +633,12 @@ static void dongle_rx_work_handler(struct k_work *work)
         case WOONG_OP_MEDIA_START:
         case WOONG_OP_MEDIA_CHUNK:
         case WOONG_OP_MEDIA_COMMIT:
+        case WOONG_OP_MEDIA_CLEAR:
             if (forward_to_right_ble(p, WOONG_PAYLOAD_LEN) != 0) {
                 resp[0] = WOONG_OP_ERR;
                 resp[1] = op;
                 resp[2] = 0xEEU;
-                send_usb_reply(resp);
+                queue_usb_reply(resp);
             }
             break;
 
@@ -610,6 +688,7 @@ static const struct hid_ops dongle_hid_ops = {
 static int woong_dongle_studio_init(void)
 {
     k_work_init(&dongle_rx_work, dongle_rx_work_handler);
+    k_work_init(&dongle_tx_work, dongle_tx_work_handler);
     k_work_init_delayable(&save_combos_work, save_combos_handler);
     k_work_init_delayable(&combo_timeout_work, combo_timeout_handler);
 

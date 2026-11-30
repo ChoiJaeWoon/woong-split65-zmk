@@ -38,8 +38,13 @@
 #define WOONG_OP_MEDIA_START  0x20U
 #define WOONG_OP_MEDIA_CHUNK  0x21U
 #define WOONG_OP_MEDIA_COMMIT 0x22U
+#define WOONG_OP_MEDIA_CLEAR  0x23U
 #define WOONG_OP_ACK          0x80U
 #define WOONG_OP_ERR          0xFFU
+
+/* Optional flow-control flags */
+#define WOONG_CHUNK_NO_ACK    0x80U /* OR'd into chunk len byte (p[3]) for windowed streaming */
+#define WOONG_RGB_FLAG_NO_ACK 0x80U /* OR'd into target byte (p[7]) for keyboard Fn+RGB mirror */
 
 /* Widget flag bits */
 #define WOONG_WFLAG_VISIBLE   0x01U
@@ -58,7 +63,7 @@ struct __packed woong_combo_entry {
     uint8_t key1;       /* 0..81 matrix position */
     uint8_t key2;       /* 0..81 matrix position */
     uint8_t layer_mask; /* bitmask of active layers (0xFF = all) */
-    uint16_t hid_usage; /* ZMK 16-bit HID usage page/id or simple keycode (e.g. 0x07, 0x05 = B) */
+    uint16_t hid_usage; /* ZMK 16-bit HID usage ID on page 0x07 (e.g. 0x05 = B) */
     uint16_t timeout_ms;
 };
 
@@ -77,7 +82,7 @@ struct __packed woong_widget_cfg {
 };
 
 struct __packed woong_album_header {
-    uint32_t magic;       /* WOONG_ALBUM_MAGIC written LAST on verified commit */
+    uint32_t magic;       /* Bytes [4..31] written first; magic at [0..3] written LAST on commit */
     uint32_t payload_len; /* Total frame/palette bytes stored starting at offset 256 */
     uint32_t crc32;       /* IEEE 802.3 CRC32 over [256 .. 256 + payload_len) */
     uint16_t frame_count;
