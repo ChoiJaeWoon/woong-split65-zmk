@@ -1,0 +1,16 @@
+---
+include:
+  - board: nice_nano_v2
+    shield: nocfree_split65_dongle
+    snippet: studio-rpc-usb-uart
+    cmake-args: -DCONFIG_ZMK_STUDIO=y
+    artifact-name: 1_nocfree_dongle_central
+  - board: nice_nano_v2
+    shield: nocfree_split65_left
+    artifact-name: 2_nocfree_left_peripheral
+  - board: nice_nano_v2
+    shield: nocfree_split65_right
+    artifact-name: 3_nocfree_right_peripheral
+  - board: nice_nano_v2
+    shield: settings_reset
+    artifact-name: 4_settings_reset

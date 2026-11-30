@@ -1,0 +1,23 @@
+if SHIELD_NOCFREE_SPLIT65_DONGLE
+
+config ZMK_KEYBOARD_NAME
+    default "Woong Split65"
+
+config ZMK_SPLIT_ROLE_CENTRAL
+    default y
+
+endif
+
+if SHIELD_NOCFREE_SPLIT65_RIGHT
+
+config LV_COLOR_16_SWAP
+    default y
+
+endif
+
+if SHIELD_NOCFREE_SPLIT65_DONGLE || SHIELD_NOCFREE_SPLIT65_LEFT || SHIELD_NOCFREE_SPLIT65_RIGHT
+
+config ZMK_SPLIT
+    default y
+
+endif
