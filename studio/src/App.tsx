@@ -13,6 +13,8 @@ import {
 } from "lucide-react";
 import {
   DONGLE_USB_PID,
+  RIGHT_LCD_USB_PID,
+  buildBootloaderPacket,
   buildGetCombosPacket,
   getSecureRedirectUrl,
   openWoongHidDevice,
@@ -448,20 +450,24 @@ export default function App() {
             <div className="space-y-2">
               {[
                 {
-                  file: "1_nocfree_dongle_central.uf2",
-                  title: "1. 무선 동글 (Central + 동시입력 콤보 + 무선 브리지)",
-                },
-                {
-                  file: "2_nocfree_left_peripheral.uf2",
-                  title: "2. 좌측 키보드 (Left Peripheral)",
-                },
-                {
-                  file: "3_nocfree_right_peripheral.uf2",
-                  title: "3. 우측 키보드 (80×160 LCD 408KB 앨범 + 3픽셀 LED)",
+                  file: "5_right_led_pure_test.uf2",
+                  title: "★ 우측 3픽셀 LED 순수 점등 진단용 (ZMK 설정 우회 · 빨/초/파/흰 자동 순환)",
                 },
                 {
                   file: "4_settings_reset.uf2",
-                  title: "4. 설정 초기화용 (페어링 꼬였을 때만 사용)",
+                  title: "4. 설정 완전 초기화용 (LED·전원·페어링 NVS 초기화)",
+                },
+                {
+                  file: "3_nocfree_right_peripheral.uf2",
+                  title: "3. 우측 키보드 정식 펌웨어 (80×160 LCD 408KB 앨범 + 3픽셀 LED)",
+                },
+                {
+                  file: "1_nocfree_dongle_central.uf2",
+                  title: "1. 무선 동글 정식 펌웨어 (Central + 동시입력 콤보 + 무선 브리지)",
+                },
+                {
+                  file: "2_nocfree_left_peripheral.uf2",
+                  title: "2. 좌측 키보드 정식 펌웨어 (Left Peripheral)",
                 },
               ].map((fw) => (
                 <a
@@ -471,12 +477,54 @@ export default function App() {
                   className="flex items-center justify-between p-3 rounded-xl bg-[#14171c] hover:bg-[#222730] border border-[#282e38] text-xs text-[#eceef2] transition-colors"
                 >
                   <span>{fw.title}</span>
-                  <span className="font-mono-num text-[11px] text-[#d8a648] flex items-center gap-1">
+                  <span className="font-mono-num text-[11px] text-[#d8a648] flex items-center gap-1 shrink-0 ml-2">
                     <Download className="w-3.5 h-3.5" />
                     다운로드
                   </span>
                 </a>
               ))}
+            </div>
+
+            <div className="pt-2 border-t border-[#282e38] space-y-2">
+              <div className="text-[11px] text-[#98a1ae]">
+                핀셋·분해 없이 USB 연결된 기기를 바로 부트로더(NICENANO)로 전환:
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={async () => {
+                    try {
+                      const d =
+                        dongleHid && dongleHid.isOpened()
+                          ? dongleHid
+                          : await openWoongHidDevice(DONGLE_USB_PID);
+                      await d.sendFireAndForget(buildBootloaderPacket());
+                      setDongleHid(null);
+                      notify("동글이 NICENANO 부트로더 모드로 전환되었습니다.");
+                    } catch (err: unknown) {
+                      notify(err instanceof Error ? err.message : "부트로더 진입 실패", "err");
+                    }
+                  }}
+                  className="py-2 px-3 rounded-lg bg-[#232830] hover:bg-[#2e3540] border border-[#363f4d] text-xs text-[#eceef2] cursor-pointer"
+                >
+                  동글 부트로더 진입
+                </button>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    try {
+                      const r = await openWoongHidDevice(RIGHT_LCD_USB_PID);
+                      await r.sendFireAndForget(buildBootloaderPacket());
+                      notify("우측 기판이 NICENANO 부트로더 모드로 전환되었습니다.");
+                    } catch (err: unknown) {
+                      notify(err instanceof Error ? err.message : "부트로더 진입 실패", "err");
+                    }
+                  }}
+                  className="py-2 px-3 rounded-lg bg-[#232830] hover:bg-[#2e3540] border border-[#363f4d] text-xs text-[#eceef2] cursor-pointer"
+                >
+                  우측 기판 부트로더 진입
+                </button>
+              </div>
             </div>
           </div>
         </div>

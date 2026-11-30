@@ -22,6 +22,7 @@ export const WOONG_OP_MEDIA_CHUNK = 0x21;
 export const WOONG_OP_MEDIA_COMMIT = 0x22;
 export const WOONG_OP_MEDIA_CLEAR = 0x23;
 export const WOONG_OP_ACK = 0x80;
+export const WOONG_OP_BOOTLOADER = 0xf0;
 export const WOONG_OP_ERR = 0xff;
 
 export const WOONG_CHUNK_NO_ACK = 0x80;
@@ -114,6 +115,12 @@ export function buildGetCombosPacket(page: number): Uint8Array {
 export function buildClearMediaPacket(): Uint8Array {
   const pkt = new Uint8Array(WOONG_PAYLOAD_LEN);
   pkt[0] = WOONG_OP_MEDIA_CLEAR;
+  return pkt;
+}
+
+export function buildBootloaderPacket(): Uint8Array {
+  const pkt = new Uint8Array(WOONG_PAYLOAD_LEN);
+  pkt[0] = WOONG_OP_BOOTLOADER;
   return pkt;
 }
 

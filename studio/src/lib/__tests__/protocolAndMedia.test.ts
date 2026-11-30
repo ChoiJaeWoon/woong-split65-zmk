@@ -8,8 +8,10 @@ import {
   WOONG_OP_MEDIA_CLEAR,
   WOONG_OP_MEDIA_COMMIT,
   WOONG_OP_MEDIA_START,
+  WOONG_OP_BOOTLOADER,
   WOONG_OP_SET_COMBO,
   WOONG_OP_SET_WIDGETS,
+  buildBootloaderPacket,
   buildClearMediaPacket,
   buildMediaUploadPackets,
   buildSetComboPacket,
@@ -117,6 +119,8 @@ describe("protocol binary framing & Review Focus guards", () => {
     const pkt = buildClearMediaPacket();
     expect(pkt).toHaveLength(63);
     expect(pkt[0]).toBe(WOONG_OP_MEDIA_CLEAR);
+    const bl = buildBootloaderPacket();
+    expect(bl[0]).toBe(WOONG_OP_BOOTLOADER);
   });
 
   it("generates HTTPS port 8443 redirect URL for non-localhost HTTP visits (Review Focus #5)", () => {
