@@ -40,6 +40,7 @@
 #define WOONG_OP_MEDIA_COMMIT 0x22U
 #define WOONG_OP_MEDIA_CLEAR  0x23U
 #define WOONG_OP_ACK          0x80U
+#define WOONG_OP_BOOTLOADER   0xF0U
 #define WOONG_OP_ERR          0xFFU
 
 /* Optional flow-control flags */

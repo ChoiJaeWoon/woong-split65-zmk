@@ -5,7 +5,10 @@ if(CONFIG_SHIELD_NOCFREE_SPLIT65_RIGHT OR CONFIG_SHIELD_NOCFREE_SPLIT65_DONGLE)
   zephyr_library_sources(ws2812_nrf_pwm.c)
 endif()
 
-if(CONFIG_SHIELD_NOCFREE_SPLIT65_RIGHT)
+if(WOONG_LED_DIAG_ONLY)
+  zephyr_compile_definitions(WOONG_LED_DIAG_ONLY=1)
+  zephyr_library_sources(woong_led_diag.c)
+elseif(CONFIG_SHIELD_NOCFREE_SPLIT65_RIGHT)
   zephyr_library_sources(woong_right_studio.c)
 endif()
 

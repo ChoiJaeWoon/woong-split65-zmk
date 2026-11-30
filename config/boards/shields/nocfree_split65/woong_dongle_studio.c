@@ -22,7 +22,11 @@
 #include <zephyr/bluetooth/uuid.h>
 #include <zephyr/sys/atomic.h>
 #include <zephyr/sys/byteorder.h>
+#include <zephyr/sys/reboot.h>
 #include <zephyr/sys/util.h>
+#if IS_ENABLED(CONFIG_RETENTION_BOOT_MODE)
+#include <zephyr/retention/bootmode.h>
+#endif
 
 #include <string.h>
 
@@ -650,6 +654,16 @@ static void dongle_rx_work_handler(struct k_work *work)
                 resp[2] = 0xEEU;
                 queue_usb_reply(resp);
             }
+            break;
+
+        case WOONG_OP_BOOTLOADER:
+            k_msleep(40);
+#if IS_ENABLED(CONFIG_RETENTION_BOOT_MODE)
+            bootmode_set(BOOT_MODE_TYPE_BOOTLOADER);
+            sys_reboot(SYS_REBOOT_WARM);
+#else
+            sys_reboot(0x57);
+#endif
             break;
 
         default:

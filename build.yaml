@@ -14,3 +14,7 @@ include:
   - board: nice_nano_v2
     shield: settings_reset
     artifact-name: 4_settings_reset
+  - board: nice_nano_v2
+    shield: nocfree_split65_right
+    cmake-args: -DCONFIG_ZMK_RGB_UNDERGLOW=n -DCONFIG_LED_STRIP=y -DWOONG_LED_DIAG_ONLY=1
+    artifact-name: 5_right_led_pure_test

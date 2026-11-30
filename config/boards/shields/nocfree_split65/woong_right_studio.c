@@ -20,7 +20,11 @@
 #include <zephyr/bluetooth/gatt.h>
 #include <zephyr/bluetooth/uuid.h>
 #include <zephyr/sys/byteorder.h>
+#include <zephyr/sys/reboot.h>
 #include <zephyr/sys/util.h>
+#if IS_ENABLED(CONFIG_RETENTION_BOOT_MODE)
+#include <zephyr/retention/bootmode.h>
+#endif
 
 #include <string.h>
 #include <stdio.h>
@@ -34,6 +38,7 @@
 #include <zmk/usb.h>
 #include <zmk/rgb_underglow.h>
 #include <zmk/split/bluetooth/peripheral.h>
+#include <drivers/ext_power.h>
 
 #include "woong_proto.h"
 
@@ -495,6 +500,12 @@ static void process_packet(uint8_t src, const uint8_t *p)
 
     case WOONG_OP_SET_RGB: {
         uint8_t sub = p[1];
+        if (sub != 0U) {
+            const struct device *ep = DEVICE_DT_GET(DT_INST(0, zmk_ext_power_generic));
+            if (device_is_ready(ep)) {
+                (void)ext_power_enable(ep);
+            }
+        }
         if (sub == 0U) {
             zmk_rgb_underglow_off();
         } else if (sub == 1U) {
@@ -768,6 +779,18 @@ static void process_packet(uint8_t src, const uint8_t *p)
         send_reply(src, resp);
         break;
     }
+
+    case WOONG_OP_BOOTLOADER:
+        if (src == SRC_USB) {
+            k_msleep(40);
+#if IS_ENABLED(CONFIG_RETENTION_BOOT_MODE)
+            bootmode_set(BOOT_MODE_TYPE_BOOTLOADER);
+            sys_reboot(SYS_REBOOT_WARM);
+#else
+            sys_reboot(0x57);
+#endif
+        }
+        break;
 
     default:
         break;
