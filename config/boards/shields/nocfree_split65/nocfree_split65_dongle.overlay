@@ -16,26 +16,24 @@
 };
 
 &pinctrl {
-    spi2_led_default: spi2_led_default {
+    spi3_default: spi3_default {
         group1 {
-            psels = <NRF_PSEL(SPIM_SCK, 1, 10)>,
-                    <NRF_PSEL(SPIM_MOSI, 0, 8)>;
+            psels = <NRF_PSEL(SPIM_MOSI, 0, 8)>;
         };
     };
-    spi2_led_sleep: spi2_led_sleep {
+    spi3_sleep: spi3_sleep {
         group1 {
-            psels = <NRF_PSEL(SPIM_SCK, 1, 10)>,
-                    <NRF_PSEL(SPIM_MOSI, 0, 8)>;
+            psels = <NRF_PSEL(SPIM_MOSI, 0, 8)>;
             low-power-enable;
         };
     };
 };
 
-&spi2 {
+&spi3 {
     compatible = "nordic,nrf-spim";
     status = "okay";
-    pinctrl-0 = <&spi2_led_default>;
-    pinctrl-1 = <&spi2_led_sleep>;
+    pinctrl-0 = <&spi3_default>;
+    pinctrl-1 = <&spi3_sleep>;
     pinctrl-names = "default", "sleep";
 
     led_strip: ws2812@0 {
@@ -45,7 +43,6 @@
         chain-length = <1>;
         spi-one-frame = <0x70>;
         spi-zero-frame = <0x40>;
-        reset-delay = <250>;
         color-mapping = <LED_COLOR_ID_GREEN LED_COLOR_ID_RED LED_COLOR_ID_BLUE>;
     };
 };
