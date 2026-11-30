@@ -98,3 +98,16 @@
         gamctrn1 = [03 1d 07 06 2e 2c 29 2d 2e 2e 37 3f 00 00 02 10];
     };
 };
+
+&code_partition {
+    reg = <0x00026000 0x00060000>;
+};
+
+&flash0 {
+    partitions {
+        album_partition: partition@86000 {
+            label = "album";
+            reg = <0x00086000 0x00066000>;
+        };
+    };
+};
