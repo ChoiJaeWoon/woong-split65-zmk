@@ -38,6 +38,14 @@
             , <&gpio0 8  GPIO_ACTIVE_HIGH>
             ;
     };
+
+    led_strip: ws2812 {
+        compatible = "worldsemi,ws2812-i2s";
+        i2s-dev = <&i2s0>;
+        chain-length = <3>;
+        color-mapping = <LED_COLOR_ID_GREEN LED_COLOR_ID_RED LED_COLOR_ID_BLUE>;
+        reset-delay = <250>;
+    };
 };
 
 &pinctrl {
@@ -55,17 +63,28 @@
         };
     };
 
-    spi3_led_default: spi3_led_default {
+    i2s0_led_default: i2s0_led_default {
         group1 {
-            psels = <NRF_PSEL(SPIM_MOSI, 0, 11)>;
+            psels = <NRF_PSEL(I2S_SCK_M, 0, 3)>,
+                    <NRF_PSEL(I2S_LRCK_M, 0, 28)>,
+                    <NRF_PSEL(I2S_SDOUT, 0, 11)>;
         };
     };
-    spi3_led_sleep: spi3_led_sleep {
+    i2s0_led_sleep: i2s0_led_sleep {
         group1 {
-            psels = <NRF_PSEL(SPIM_MOSI, 0, 11)>;
+            psels = <NRF_PSEL(I2S_SCK_M, 0, 3)>,
+                    <NRF_PSEL(I2S_LRCK_M, 0, 28)>,
+                    <NRF_PSEL(I2S_SDOUT, 0, 11)>;
             low-power-enable;
         };
     };
+};
+
+&i2s0 {
+    status = "okay";
+    pinctrl-0 = <&i2s0_led_default>;
+    pinctrl-1 = <&i2s0_led_sleep>;
+    pinctrl-names = "default", "sleep";
 };
 
 &spi1 {
@@ -100,23 +119,5 @@
         frmctr3 = [01 2c 2d 01 2c 2d];
         gamctrp1 = [02 1c 07 12 37 32 29 2d 29 25 2b 39 00 01 03 10];
         gamctrn1 = [03 1d 07 06 2e 2c 29 2d 2e 2e 37 3f 00 00 02 10];
-    };
-};
-
-&spi3 {
-    compatible = "nordic,nrf-spim";
-    status = "okay";
-    pinctrl-0 = <&spi3_led_default>;
-    pinctrl-1 = <&spi3_led_sleep>;
-    pinctrl-names = "default", "sleep";
-
-    led_strip: ws2812@0 {
-        compatible = "worldsemi,ws2812-spi";
-        reg = <0>;
-        spi-max-frequency = <4000000>;
-        chain-length = <3>;
-        spi-one-frame = <0x70>;
-        spi-zero-frame = <0x40>;
-        color-mapping = <LED_COLOR_ID_GREEN LED_COLOR_ID_RED LED_COLOR_ID_BLUE>;
     };
 };
