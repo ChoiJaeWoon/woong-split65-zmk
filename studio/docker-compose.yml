@@ -1,0 +1,16 @@
+services:
+  woong-studio:
+    build: .
+    container_name: woong-studio
+    restart: unless-stopped
+    ports:
+      - "8765:80"
+      - "8443:443"
+    volumes:
+      - ./certs:/etc/caddy/certs:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
+volumes:
+  caddy_data:
+  caddy_config:
