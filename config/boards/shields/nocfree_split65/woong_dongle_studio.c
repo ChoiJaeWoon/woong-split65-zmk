@@ -72,6 +72,8 @@ K_MSGQ_DEFINE(dongle_tx_q, WOONG_PAYLOAD_LEN, 16, 4);
 static struct k_work dongle_rx_work;
 static struct k_work dongle_tx_work;
 static struct k_work_delayable save_combos_work;
+static K_THREAD_STACK_DEFINE(dongle_rx_wq_stack, 1536);
+static struct k_work_q dongle_rx_wq;
 
 /* ==================== 1. Dynamic 16-Slot 2-Key Combo Engine ==================== */
 
@@ -675,7 +677,7 @@ static int dongle_hid_set_report(const struct device *dev, struct usb_setup_pack
     memcpy(pkt, src, MIN((size_t)slen, WOONG_PAYLOAD_LEN));
 
     if (k_msgq_put(&dongle_rx_q, pkt, K_NO_WAIT) == 0) {
-        k_work_submit(&dongle_rx_work);
+        k_work_submit_to_queue(&dongle_rx_wq, &dongle_rx_work);
     }
     return 0;
 }
@@ -687,6 +689,10 @@ static const struct hid_ops dongle_hid_ops = {
 
 static int woong_dongle_studio_init(void)
 {
+    k_work_queue_init(&dongle_rx_wq);
+    k_work_queue_start(&dongle_rx_wq, dongle_rx_wq_stack,
+                       K_THREAD_STACK_SIZEOF(dongle_rx_wq_stack),
+                       K_PRIO_PREEMPT(6), NULL);
     k_work_init(&dongle_rx_work, dongle_rx_work_handler);
     k_work_init(&dongle_tx_work, dongle_tx_work_handler);
     k_work_init_delayable(&save_combos_work, save_combos_handler);
