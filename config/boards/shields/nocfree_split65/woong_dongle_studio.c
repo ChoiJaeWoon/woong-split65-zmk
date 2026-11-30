@@ -270,6 +270,7 @@ ZMK_SUBSCRIPTION(woong_dyn_combo, zmk_position_state_changed);
 static struct bt_uuid_128 sync_svc_uuid = BT_UUID_INIT_128(WOONG_SYNC_SVC_UUID_VAL);
 static struct bt_uuid_128 sync_cmd_uuid = BT_UUID_INIT_128(WOONG_SYNC_CMD_UUID_VAL);
 static struct bt_uuid_128 sync_ack_uuid = BT_UUID_INIT_128(WOONG_SYNC_ACK_UUID_VAL);
+static struct bt_uuid_16 ccc_uuid = BT_UUID_INIT_16(BT_UUID_GATT_CCC_VAL);
 
 struct conn_sync_ctx {
     struct bt_gatt_exchange_params mtu_params;
@@ -360,6 +361,13 @@ static uint8_t gatt_discover_cb(struct bt_conn *conn, const struct bt_gatt_attr 
     if (ctx->phase == 1U) {
         const struct bt_gatt_chrc *chrc = attr->user_data;
         ctx->cmd_handle = chrc->value_handle;
+        if (right_conn != NULL && right_conn != conn) {
+            bt_conn_unref(right_conn);
+        }
+        if (right_conn != conn) {
+            right_conn = bt_conn_ref(conn);
+        }
+        right_cmd_handle = ctx->cmd_handle;
 
         ctx->phase = 2U;
         memset(&ctx->disc_params, 0, sizeof(ctx->disc_params));
@@ -378,7 +386,7 @@ static uint8_t gatt_discover_cb(struct bt_conn *conn, const struct bt_gatt_attr 
 
         ctx->phase = 3U;
         memset(&ctx->disc_params, 0, sizeof(ctx->disc_params));
-        ctx->disc_params.uuid = BT_UUID_GATT_CCC;
+        ctx->disc_params.uuid = &ccc_uuid.uuid;
         ctx->disc_params.func = gatt_discover_cb;
         ctx->disc_params.start_handle = ctx->ack_val_handle + 1U;
         ctx->disc_params.end_handle = ctx->svc_end;
