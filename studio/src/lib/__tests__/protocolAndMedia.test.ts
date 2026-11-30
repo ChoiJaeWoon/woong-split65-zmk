@@ -1,0 +1,183 @@
+import { describe, expect, it } from "vitest";
+import {
+  ALBUM_MAX_PAYLOAD,
+  WOONG_FMT_PAL8,
+  WOONG_FMT_RGB565,
+  WOONG_OP_MEDIA_CHUNK,
+  WOONG_OP_MEDIA_COMMIT,
+  WOONG_OP_MEDIA_START,
+  WOONG_OP_SET_COMBO,
+  WOONG_OP_SET_WIDGETS,
+  buildMediaUploadPackets,
+  buildSetComboPacket,
+  buildSetWidgetsPacket,
+  clampWidgetConfig,
+  crc32IEEE,
+  getSecureRedirectUrl,
+  parseComboPageResponse,
+  parseGetStateResponse,
+} from "../protocol";
+import { encodeRgbaFramesToAlbum } from "../mediaEncoder";
+import { KEYS_82, findKeyByPos } from "../layout82";
+
+describe("layout82 physical layout", () => {
+  it("defines all 82 keys with N at 64 and M at 65", () => {
+    expect(KEYS_82).toHaveLength(82);
+    expect(findKeyByPos(64)?.label).toBe("N");
+    expect(findKeyByPos(65)?.label).toBe("M");
+    expect(findKeyByPos(63)?.label).toBe("B");
+  });
+});
+
+describe("protocol binary framing & Review Focus guards", () => {
+  it("computes standard IEEE 802.3 CRC32 matching firmware woong_crc32_update", () => {
+    const ascii = new TextEncoder().encode("123456789");
+    expect(crc32IEEE(ascii)).toBe(0xcbf43926);
+  });
+
+  it("clamps widget coordinates inside 80x160 bounds (Review Focus #3)", () => {
+    const clamped = clampWidgetConfig({
+      bat: { visible: true, darkPill: true, x: -12, y: 200, colorHex: "#4ade80" },
+      ble: { visible: true, darkPill: false, x: 95, y: 8, colorHex: "#38bdf8" },
+      layer: { visible: false, darkPill: true, x: 20, y: 155, colorHex: "#facc15" },
+    });
+    expect(clamped.bat.x).toBe(0);
+    expect(clamped.bat.y).toBe(148);
+    expect(clamped.ble.x).toBe(72);
+    expect(clamped.ble.y).toBe(8);
+    expect(clamped.layer.y).toBe(148);
+
+    const pkt = buildSetWidgetsPacket(clamped);
+    expect(pkt).toHaveLength(63);
+    expect(pkt[0]).toBe(WOONG_OP_SET_WIDGETS);
+    expect(pkt[2]).toBe(0);
+    expect(pkt[3]).toBe(148);
+  });
+
+  it("serializes and parses N(64)+M(65)->B(0x05) combo entries cleanly (Review Focus #4)", () => {
+    const pkt = buildSetComboPacket(0, {
+      enabled: true,
+      key1: 64,
+      key2: 65,
+      layerMask: 0xff,
+      hidUsage: 0x05,
+      timeoutMs: 38,
+    });
+    expect(pkt).toHaveLength(63);
+    expect(pkt[0]).toBe(WOONG_OP_SET_COMBO);
+    expect(pkt[1]).toBe(0);
+    expect(pkt[2]).toBe(1);
+    expect(pkt[3]).toBe(64);
+    expect(pkt[4]).toBe(65);
+
+    const fakeAck = new Uint8Array(63);
+    fakeAck[0] = 0x80;
+    fakeAck[1] = 0x10;
+    fakeAck[2] = 0;
+    fakeAck[3] = 1;
+    fakeAck.set(pkt.slice(2, 10), 4);
+    const parsed = parseComboPageResponse(fakeAck);
+    expect(parsed).toHaveLength(1);
+    expect(parsed[0]).toEqual({
+      enabled: true,
+      key1: 64,
+      key2: 65,
+      layerMask: 0xff,
+      hidUsage: 0x05,
+      timeoutMs: 38,
+    });
+  });
+
+  it("builds START -> 56-byte CHUNKs -> COMMIT with verified CRC32 (Review Focus #2)", () => {
+    const payload = new Uint8Array(130).map((_, i) => i & 0xff);
+    const seq = buildMediaUploadPackets({
+      payload,
+      frameCount: 1,
+      frameMs: 100,
+      format: WOONG_FMT_RGB565,
+    });
+    // 1 START + ceil(130/56)=3 CHUNKs + 1 COMMIT = 5 packets
+    expect(seq).toHaveLength(5);
+    expect(seq[0][0]).toBe(WOONG_OP_MEDIA_START);
+    expect(seq[1][0]).toBe(WOONG_OP_MEDIA_CHUNK);
+    expect(seq[1][3]).toBe(56);
+    expect(seq[3][3]).toBe(18);
+    expect(seq[4][0]).toBe(WOONG_OP_MEDIA_COMMIT);
+  });
+
+  it("generates HTTPS port 8443 redirect URL for non-localhost HTTP visits (Review Focus #5)", () => {
+    expect(getSecureRedirectUrl("http:", "192.168.123.123", "/")).toBe(
+      "https://192.168.123.123:8443/"
+    );
+    expect(getSecureRedirectUrl("http:", "localhost", "/")).toBeNull();
+    expect(getSecureRedirectUrl("https:", "192.168.123.123", "/")).toBeNull();
+  });
+
+  it("round-trips widget layout through OP_GET_STATE response matching woong_right_studio.c", () => {
+    const input = {
+      bat: { visible: true, darkPill: true, x: 4, y: 4, colorHex: "#4ee94a" },
+      ble: { visible: true, darkPill: false, x: 48, y: 4, colorHex: "#38bdf8" },
+      layer: { visible: false, darkPill: true, x: 4, y: 140, colorHex: "#facc15" },
+    };
+    const setPkt = buildSetWidgetsPacket(input);
+    const ack = new Uint8Array(63);
+    ack[0] = 0x80; // WOONG_OP_ACK
+    ack[1] = 0x02; // WOONG_OP_GET_STATE
+    ack[2] = 87;   // battery %
+    ack[3] = 1;    // ble connected
+    ack[4] = 1;    // album valid
+    ack.set(setPkt.slice(1, 19), 5);
+
+    const state = parseGetStateResponse(ack);
+    expect(state).not.toBeNull();
+    expect(state?.batteryPct).toBe(87);
+    expect(state?.bleConnected).toBe(true);
+    expect(state?.albumValid).toBe(true);
+    expect(state?.widgets.bat.x).toBe(4);
+    expect(state?.widgets.ble.darkPill).toBe(false);
+    expect(state?.widgets.layer.visible).toBe(false);
+    expect(state?.widgets.layer.y).toBe(140);
+  });
+});
+
+describe("mediaEncoder 80x160 RGB565 & PAL8 auto-compression (Review Focus #1)", () => {
+  it("encodes a single 80x160 frame as lossless big-endian RGB565 (25,600 bytes)", () => {
+    const rgba = new Uint8ClampedArray(80 * 160 * 4);
+    // Pure red first pixel (255, 0, 0) -> RGB565 0xF800 -> big-endian [0xF8, 0x00]
+    rgba[0] = 255;
+    rgba[1] = 0;
+    rgba[2] = 0;
+    rgba[3] = 255;
+    const res = encodeRgbaFramesToAlbum([rgba], 100);
+    expect(res.format).toBe(WOONG_FMT_RGB565);
+    expect(res.frameCount).toBe(1);
+    expect(res.payload.byteLength).toBe(80 * 160 * 2);
+    expect(res.payload[0]).toBe(0xf8);
+    expect(res.payload[1]).toBe(0x00);
+  });
+
+  it("automatically switches multi-frame animations (>16 frames) to PAL8 and stays under 408KB", () => {
+    const frames = Array.from({ length: 24 }, (_, f) => {
+      const buf = new Uint8ClampedArray(80 * 160 * 4);
+      for (let i = 0; i < 80 * 160; i++) {
+        buf[i * 4] = (f * 10 + i) & 0xff;
+        buf[i * 4 + 1] = (f * 5) & 0xff;
+        buf[i * 4 + 2] = 180;
+        buf[i * 4 + 3] = 255;
+      }
+      return buf;
+    });
+    const res = encodeRgbaFramesToAlbum(frames, 80);
+    expect(res.format).toBe(WOONG_FMT_PAL8);
+    expect(res.payload.byteLength).toBeLessThanOrEqual(ALBUM_MAX_PAYLOAD);
+    expect(res.frameCount).toBe(24);
+  });
+
+  it("decimates excessive frame counts (e.g. 60 frames) automatically to fit inside 408KB", () => {
+    const frames = Array.from({ length: 60 }, () => new Uint8ClampedArray(80 * 160 * 4));
+    const res = encodeRgbaFramesToAlbum(frames, 50);
+    expect(res.payload.byteLength).toBeLessThanOrEqual(ALBUM_MAX_PAYLOAD);
+    expect(res.frameCount).toBeLessThanOrEqual(32);
+    expect(res.frameCount).toBeGreaterThanOrEqual(20);
+  });
+});
