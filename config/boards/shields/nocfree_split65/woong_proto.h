@@ -25,6 +25,10 @@
 #define WOONG_FMT_RGB565     0x01U /* Uncompressed 80x160 big-endian RGB565 frames (25,600 B/frame) */
 #define WOONG_FMT_PAL8       0x02U /* 256-entry RGB565 palette (512 B) + 80x160 8-bit indices (12,800 B/frame) */
 
+/* Built-in procedural LCD themes (persisted in Right NVS when album_valid == false) */
+#define WOONG_THEME_STARFIELD 0x00U
+#define WOONG_THEME_ECG       0x01U
+
 #define WOONG_MAX_COMBOS     16U
 
 /* Wire opcodes (byte 0 of 63-byte payload) */
@@ -34,6 +38,7 @@
 #define WOONG_OP_SET_COMBO    0x11U
 #define WOONG_OP_SET_RGB      0x18U
 #define WOONG_OP_SET_LAYER    0x1AU
+#define WOONG_OP_SET_CPM      0x1BU /* Internal Dongle -> Right 16-bit typing speed (CPM) sync */
 #define WOONG_OP_SET_WIDGETS  0x1CU
 #define WOONG_OP_MEDIA_START  0x20U
 #define WOONG_OP_MEDIA_CHUNK  0x21U

@@ -11,6 +11,8 @@ import {
   WOONG_OP_BOOTLOADER,
   WOONG_OP_SET_COMBO,
   WOONG_OP_SET_WIDGETS,
+  WOONG_THEME_ECG,
+  WOONG_THEME_STARFIELD,
   buildBootloaderPacket,
   buildClearMediaPacket,
   buildMediaUploadPackets,
@@ -25,6 +27,7 @@ import {
 import { encodeRgbaFramesToAlbum } from "../mediaEncoder";
 import { KEYS_82, findKeyByPos } from "../layout82";
 import { mapKeyEventToPositions } from "../keyTesterMap";
+import { EcgMonitorSim } from "../ecgPreview";
 
 describe("layout82 physical layout & keyTesterMap", () => {
   it("defines all 82 keys with N at 64 and M at 65", () => {
@@ -127,12 +130,57 @@ describe("protocol binary framing & Review Focus guards", () => {
     expect(seq[12][0]).toBe(WOONG_OP_MEDIA_COMMIT);
   });
 
-  it("builds OP_MEDIA_CLEAR packet to restore built-in starfield background", () => {
+  it("builds OP_MEDIA_CLEAR packet with builtinTheme ID and parses builtinTheme from OP_GET_STATE", () => {
     const pkt = buildClearMediaPacket();
     expect(pkt).toHaveLength(63);
     expect(pkt[0]).toBe(WOONG_OP_MEDIA_CLEAR);
+    expect(pkt[1]).toBe(WOONG_THEME_STARFIELD);
+
+    const ecgPkt = buildClearMediaPacket(WOONG_THEME_ECG);
+    expect(ecgPkt[0]).toBe(WOONG_OP_MEDIA_CLEAR);
+    expect(ecgPkt[1]).toBe(WOONG_THEME_ECG);
+
+    const ack = new Uint8Array(63);
+    ack[0] = 0x80;
+    ack[1] = 0x02;
+    ack[2] = 92;
+    ack[3] = 1;
+    ack[4] = 0;
+    ack[23] = WOONG_THEME_ECG;
+    expect(parseGetStateResponse(ack)?.builtinTheme).toBe(WOONG_THEME_ECG);
+
     const bl = buildBootloaderPacket();
     expect(bl[0]).toBe(WOONG_OP_BOOTLOADER);
+  });
+
+  it("renders phosphor-green flatline at 0 CPM and connected QRS spikes at high CPM without red", () => {
+    const sim = new EcgMonitorSim();
+    const flat = sim.step(0);
+    expect(flat).toHaveLength(80 * 160 * 4);
+    const baseIdx = (82 * 80 + sim.cursorX) * 4;
+    expect(flat[baseIdx + 1]).toBeGreaterThan(200);
+    expect(flat[baseIdx + 1]).toBeGreaterThan(flat[baseIdx] * 2);
+
+    // Run 40 steps at extreme burst CPM (clamped cleanly) and verify tall vertical excursion appears
+    let minY = 82;
+    let maxY = 82;
+    let frame = flat;
+    for (let i = 0; i < 40; i++) {
+      frame = sim.step(1400);
+    }
+    for (let x = 0; x < 80; x++) {
+      for (let y = 0; y < 160; y++) {
+        const g = frame[(y * 80 + x) * 4 + 1];
+        const r = frame[(y * 80 + x) * 4];
+        expect(g).toBeGreaterThanOrEqual(r);
+        if (g > 120) {
+          if (y < minY) minY = y;
+          if (y > maxY) maxY = y;
+        }
+      }
+    }
+    expect(minY).toBeLessThan(55);
+    expect(maxY).toBeGreaterThan(92);
   });
 
   it("generates HTTPS port 8443 redirect URL for non-localhost HTTP visits (Review Focus #5)", () => {

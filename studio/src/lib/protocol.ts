@@ -11,6 +11,10 @@ export const ALBUM_MAX_PAYLOAD = 408 * 1024 - 256; // 417,536 bytes
 export const WOONG_FMT_RGB565 = 0x01;
 export const WOONG_FMT_PAL8 = 0x02;
 
+export const WOONG_THEME_STARFIELD = 0x00;
+export const WOONG_THEME_ECG = 0x01;
+export type BuiltinThemeId = typeof WOONG_THEME_STARFIELD | typeof WOONG_THEME_ECG;
+
 export const WOONG_OP_PING = 0x01;
 export const WOONG_OP_GET_STATE = 0x02;
 export const WOONG_OP_GET_COMBOS = 0x10;
@@ -62,6 +66,7 @@ export interface RightDeviceState {
   batteryPct: number;
   bleConnected: boolean;
   albumValid: boolean;
+  builtinTheme: BuiltinThemeId;
   widgets: WidgetLayoutCfg;
 }
 
@@ -112,9 +117,12 @@ export function buildGetCombosPacket(page: number): Uint8Array {
   return pkt;
 }
 
-export function buildClearMediaPacket(): Uint8Array {
+export function buildClearMediaPacket(
+  themeId: BuiltinThemeId = WOONG_THEME_STARFIELD
+): Uint8Array {
   const pkt = new Uint8Array(WOONG_PAYLOAD_LEN);
   pkt[0] = WOONG_OP_MEDIA_CLEAR;
+  pkt[1] = themeId === WOONG_THEME_ECG ? WOONG_THEME_ECG : WOONG_THEME_STARFIELD;
   return pkt;
 }
 
@@ -147,6 +155,10 @@ export function parseGetStateResponse(resp63: Uint8Array): RightDeviceState | nu
     batteryPct: resp63[2],
     bleConnected: resp63[3] !== 0,
     albumValid: resp63[4] !== 0,
+    builtinTheme:
+      resp63.byteLength > 23 && resp63[23] === WOONG_THEME_ECG
+        ? WOONG_THEME_ECG
+        : WOONG_THEME_STARFIELD,
     widgets: {
       bat: readItem(5),
       ble: readItem(11),
