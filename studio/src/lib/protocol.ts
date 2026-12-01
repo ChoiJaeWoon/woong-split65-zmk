@@ -3,6 +3,7 @@ export const WOONG_HID_USAGE = 0x61;
 export const WOONG_REPORT_ID = 0x01;
 export const WOONG_PAYLOAD_LEN = 63;
 
+export const WOONG_USB_VID = 0x1d50;
 export const DONGLE_USB_PID = 0x615e;
 export const RIGHT_LCD_USB_PID = 0x615f;
 
@@ -321,14 +322,32 @@ export interface HidDeviceHandle {
   close(): Promise<void>;
 }
 
+interface WebHidFilter {
+  vendorId?: number;
+  productId?: number;
+  usagePage?: number;
+  usage?: number;
+}
+
 interface WebHidNavigator {
   hid?: {
-    requestDevice(opts: {
-      filters: Array<{ usagePage?: number; usage?: number; productId?: number }>;
-    }): Promise<any[]>;
+    requestDevice(opts: { filters: WebHidFilter[] }): Promise<any[]>;
     addEventListener(type: string, cb: (ev: any) => void): void;
     removeEventListener(type: string, cb: (ev: any) => void): void;
   };
+}
+
+export function buildWoongHidFilters(preferredPid?: number): WebHidFilter[] {
+  return preferredPid
+    ? [
+        {
+          vendorId: WOONG_USB_VID,
+          productId: preferredPid,
+          usagePage: WOONG_HID_USAGE_PAGE,
+          usage: WOONG_HID_USAGE,
+        },
+      ]
+    : [{ vendorId: WOONG_USB_VID, usagePage: WOONG_HID_USAGE_PAGE, usage: WOONG_HID_USAGE }];
 }
 
 export async function openWoongHidDevice(
@@ -339,9 +358,7 @@ export async function openWoongHidDevice(
   if (!nav.hid) {
     throw new Error("이 브라우저는 WebHID를 지원하지 않거나 HTTPS 연결이 아닙니다.");
   }
-  const filters = preferredPid
-    ? [{ usagePage: WOONG_HID_USAGE_PAGE, usage: WOONG_HID_USAGE, productId: preferredPid }]
-    : [{ usagePage: WOONG_HID_USAGE_PAGE, usage: WOONG_HID_USAGE }];
+  const filters = buildWoongHidFilters(preferredPid);
 
   const devices = await nav.hid.requestDevice({ filters });
   if (!devices || devices.length === 0) {

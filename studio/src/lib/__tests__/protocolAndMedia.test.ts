@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   ALBUM_MAX_PAYLOAD,
+  DONGLE_USB_PID,
   WOONG_CHUNK_NO_ACK,
   WOONG_FMT_PAL8,
   WOONG_FMT_RGB565,
@@ -13,11 +14,13 @@ import {
   WOONG_OP_SET_WIDGETS,
   WOONG_THEME_ECG,
   WOONG_THEME_STARFIELD,
+  WOONG_USB_VID,
   buildBootloaderPacket,
   buildClearMediaPacket,
   buildMediaUploadPackets,
   buildSetComboPacket,
   buildSetWidgetsPacket,
+  buildWoongHidFilters,
   clampWidgetConfig,
   crc32IEEE,
   getSecureRedirectUrl,
@@ -190,6 +193,22 @@ describe("protocol binary framing & Review Focus guards", () => {
     }
     expect(minY).toBeLessThan(55);
     expect(maxY).toBeGreaterThan(92);
+  });
+
+  it("includes vendorId 0x1d50 whenever productId is set in WebHID filters", () => {
+    const dongleFilters = buildWoongHidFilters(DONGLE_USB_PID);
+    expect(dongleFilters).toEqual([
+      {
+        vendorId: WOONG_USB_VID,
+        productId: DONGLE_USB_PID,
+        usagePage: 0xff60,
+        usage: 0x61,
+      },
+    ]);
+    expect(WOONG_USB_VID).toBe(0x1d50);
+
+    const anyFilters = buildWoongHidFilters();
+    expect(anyFilters).toEqual([{ vendorId: WOONG_USB_VID, usagePage: 0xff60, usage: 0x61 }]);
   });
 
   it("generates HTTPS port 8443 redirect URL for non-localhost HTTP visits (Review Focus #5)", () => {
