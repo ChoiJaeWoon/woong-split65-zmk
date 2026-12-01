@@ -22,6 +22,8 @@ interface SplitKeyboardCanvasProps {
   ledPreview: LedPreviewState;
   lcdFrames: Uint8ClampedArray[] | null;
   lcdFrameIdx: number;
+  builtinEcgFrame?: Uint8ClampedArray | null;
+  liveCpm?: number | null;
   widgets: WidgetLayoutCfg;
   activeLayerIndex: number;
   onClickLcdBay?: () => void;
@@ -43,6 +45,8 @@ export function SplitKeyboardCanvas({
   ledPreview,
   lcdFrames,
   lcdFrameIdx,
+  builtinEcgFrame,
+  liveCpm,
   widgets,
   activeLayerIndex,
   onClickLcdBay,
@@ -60,6 +64,9 @@ export function SplitKeyboardCanvas({
       const frame = lcdFrames[lcdFrameIdx % lcdFrames.length];
       const img = new ImageData(new Uint8ClampedArray(frame), LCD_W, LCD_H);
       ctx.putImageData(img, 0, 0);
+    } else if (builtinEcgFrame) {
+      const img = new ImageData(new Uint8ClampedArray(builtinEcgFrame), LCD_W, LCD_H);
+      ctx.putImageData(img, 0, 0);
     } else {
       const grad = ctx.createLinearGradient(0, 0, 0, LCD_H);
       grad.addColorStop(0, "#0a0e1c");
@@ -75,7 +82,7 @@ export function SplitKeyboardCanvas({
       ctx.fillStyle = "#090b12";
       ctx.fillRect(0, 134, LCD_W, 26);
     }
-  }, [lcdFrames, lcdFrameIdx]);
+  }, [lcdFrames, lcdFrameIdx, builtinEcgFrame]);
 
   const totalWidth = Math.round((16.75 + RIGHT_SHIFT_U) * UNIT_PX);
   const totalHeight = Math.round(6.05 * UNIT_PX);
@@ -290,7 +297,11 @@ export function SplitKeyboardCanvas({
                   }}
                   className="absolute text-[7px] font-mono-num leading-none px-0.5 rounded bg-black/65 pointer-events-none"
                 >
-                  {activeLayerIndex === 0 ? "Base" : `L${activeLayerIndex}`}
+                  {activeLayerIndex === 0
+                    ? liveCpm != null && !lcdFrames
+                      ? String(liveCpm)
+                      : "Base"
+                    : `L${activeLayerIndex}`}
                 </span>
               )}
               <span className="absolute inset-0 bg-[#3ba4f6]/0 group-hover:bg-[#3ba4f6]/15 transition-colors" />

@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
+  Activity,
   Grid,
   ImagePlus,
   Radio,
@@ -15,6 +16,8 @@ import {
   WOONG_FMT_PAL8,
   WOONG_FMT_RGB565,
   WOONG_OP_MEDIA_CHUNK,
+  WOONG_THEME_ECG,
+  WOONG_THEME_STARFIELD,
   buildClearMediaPacket,
   buildGetStatePacket,
   buildMediaUploadPackets,
@@ -22,6 +25,7 @@ import {
   clampWidgetConfig,
   openWoongHidDevice,
   parseGetStateResponse,
+  type BuiltinThemeId,
   type HidDeviceHandle,
   type MediaUploadSpec,
   type WidgetItemCfg,
@@ -39,6 +43,10 @@ interface LcdStudioTabProps {
   frameIdx: number;
   frameMs: number;
   onChangeMedia: (frames: Uint8ClampedArray[] | null, frameMs: number) => void;
+  builtinTheme: BuiltinThemeId;
+  onChangeBuiltinTheme: (theme: BuiltinThemeId) => void;
+  builtinEcgFrame: Uint8ClampedArray | null;
+  liveCpm: number;
   widgets: WidgetLayoutCfg;
   onChangeWidgets: (next: WidgetLayoutCfg) => void;
   dongleHid: HidDeviceHandle | null;
@@ -95,6 +103,10 @@ export function LcdStudioTab({
   frameIdx,
   frameMs,
   onChangeMedia,
+  builtinTheme,
+  onChangeBuiltinTheme,
+  builtinEcgFrame,
+  liveCpm,
   widgets,
   onChangeWidgets,
   dongleHid,
@@ -138,6 +150,9 @@ export function LcdStudioTab({
       const f = frames[frameIdx % frames.length];
       const img = new ImageData(new Uint8ClampedArray(f), LCD_W, LCD_H);
       ctx.putImageData(img, 0, 0);
+    } else if (builtinTheme === WOONG_THEME_ECG && builtinEcgFrame) {
+      const img = new ImageData(new Uint8ClampedArray(builtinEcgFrame), LCD_W, LCD_H);
+      ctx.putImageData(img, 0, 0);
     } else {
       const grad = ctx.createLinearGradient(0, 0, 0, LCD_H);
       grad.addColorStop(0, "#0a0e1c");
@@ -153,7 +168,7 @@ export function LcdStudioTab({
       ctx.fillStyle = "#090b12";
       ctx.fillRect(0, 134, LCD_W, 26);
     }
-  }, [frames, frameIdx]);
+  }, [frames, frameIdx, builtinTheme, builtinEcgFrame]);
 
   const handleFilePicked = async (file: File | undefined) => {
     if (!file) return;
@@ -215,6 +230,10 @@ export function LcdStudioTab({
           albumValid: parsed.albumValid,
         });
         onChangeWidgets(parsed.widgets);
+        onChangeBuiltinTheme(parsed.builtinTheme);
+        if (!parsed.albumValid) {
+          onChangeMedia(null, 120);
+        }
         onNotify(`우측 키보드 상태 동기화 완료 (배터리 ${parsed.batteryPct}%)`);
       }
     } catch (err: unknown) {
@@ -251,16 +270,23 @@ export function LcdStudioTab({
 
     const startedAt = performance.now();
     try {
-      /* If frames === null ("기본 별빛 배경"), restore built-in starfield via OP_MEDIA_CLEAR */
+      /* If frames === null, activate selected built-in procedural theme via OP_MEDIA_CLEAR */
       if (!encodedSpec) {
+        const isEcg = builtinTheme === WOONG_THEME_ECG;
         setUploadProgress({
           mode,
           pct: 50,
-          detail: "기본 별빛 야경 배경 및 위젯 배치 적용 중...",
+          detail: isEcg
+            ? "심전도(ECG) 모니터 테마 및 위젯 배치 적용 중..."
+            : "기본 별빛 야경 배경 및 위젯 배치 적용 중...",
         });
         await dev.sendAndWaitAck(buildSetWidgetsPacket(widgets), 4000);
-        await dev.sendAndWaitAck(buildClearMediaPacket(), 5000);
-        onNotify("기본 별빛 야경 배경과 위젯 배치가 적용되었습니다.");
+        await dev.sendAndWaitAck(buildClearMediaPacket(builtinTheme), 5000);
+        onNotify(
+          isEcg
+            ? "심전도(ECG) 모니터 테마와 위젯 배치가 적용되었습니다."
+            : "기본 별빛 야경 배경과 위젯 배치가 적용되었습니다."
+        );
         return;
       }
 
@@ -333,7 +359,11 @@ export function LcdStudioTab({
       title: "무선 연결 상태",
       sample: rightStatus && !rightStatus.bleConnected ? "🛜 --" : "🛜 OK",
     },
-    { key: "layer", title: "현재 레이어", sample: "Base" },
+    {
+      key: "layer",
+      title: !frames && builtinTheme === WOONG_THEME_ECG ? "타자속도 / 레이어" : "현재 레이어",
+      sample: !frames && builtinTheme === WOONG_THEME_ECG ? String(liveCpm) : "Base",
+    },
   ];
 
   return (
@@ -445,13 +475,35 @@ export function LcdStudioTab({
         <div className="rounded-xl bg-[#1c2026] border border-[#2b313b] p-4 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <h3 className="text-sm font-semibold text-[#eceef2]">배경 이미지 / 움짤(GIF) 선택</h3>
-            <div className="flex items-center gap-1.5">
+            <div className="flex flex-wrap items-center gap-1.5">
               <button
                 type="button"
-                onClick={() => onChangeMedia(null, 120)}
-                className="px-2.5 py-1 rounded bg-[#16191e] hover:bg-[#232830] border border-[#2b313b] text-[11px] text-[#98a1ae] cursor-pointer"
+                onClick={() => {
+                  onChangeBuiltinTheme(WOONG_THEME_STARFIELD);
+                  onChangeMedia(null, 120);
+                }}
+                className={`px-2.5 py-1 rounded border text-[11px] cursor-pointer transition-colors ${
+                  !frames && builtinTheme === WOONG_THEME_STARFIELD
+                    ? "bg-[#232830] border-[#d8a648] text-[#eceef2]"
+                    : "bg-[#16191e] hover:bg-[#232830] border-[#2b313b] text-[#98a1ae]"
+                }`}
               >
                 기본 별빛 배경
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  onChangeBuiltinTheme(WOONG_THEME_ECG);
+                  onChangeMedia(null, 45);
+                }}
+                className={`flex items-center gap-1 px-2.5 py-1 rounded border text-[11px] cursor-pointer transition-colors ${
+                  !frames && builtinTheme === WOONG_THEME_ECG
+                    ? "bg-[#11261b] border-[#38fa7c] text-[#6ee7b7]"
+                    : "bg-[#16191e] hover:bg-[#232830] border-[#2b313b] text-[#38fa7c]"
+                }`}
+              >
+                <Activity className="w-3 h-3" />
+                심전도 모니터
               </button>
               <button
                 type="button"
@@ -526,7 +578,11 @@ export function LcdStudioTab({
                     {encodedSpec.frameCount}프레임
                   </span>
                 ) : (
-                  <span className="text-[#66707f]">내장 기본 배경 사용 중</span>
+                  <span className="text-[#66707f]">
+                    {builtinTheme === WOONG_THEME_ECG
+                      ? "내장 심전도(ECG) 실시간 엔진"
+                      : "내장 기본 별빛 배경 사용 중"}
+                  </span>
                 )}
               </div>
               <span className="font-mono-num text-xs text-[#eceef2]">

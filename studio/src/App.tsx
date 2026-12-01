@@ -15,15 +15,19 @@ import {
 import {
   DONGLE_USB_PID,
   RIGHT_LCD_USB_PID,
+  WOONG_THEME_ECG,
+  WOONG_THEME_STARFIELD,
   buildBootloaderPacket,
   buildGetCombosPacket,
   getSecureRedirectUrl,
   openWoongHidDevice,
   parseComboPageResponse,
+  type BuiltinThemeId,
   type ComboEntry,
   type HidDeviceHandle,
   type WidgetLayoutCfg,
 } from "./lib/protocol";
+import { EcgMonitorSim } from "./lib/ecgPreview";
 import {
   connectZmkStudioDongle,
   formatBindingLabel,
@@ -94,6 +98,11 @@ export default function App() {
   const [lcdFrames, setLcdFrames] = useState<Uint8ClampedArray[] | null>(null);
   const [lcdFrameMs, setLcdFrameMs] = useState<number>(100);
   const [lcdFrameIdx, setLcdFrameIdx] = useState<number>(0);
+  const [builtinTheme, setBuiltinTheme] = useState<BuiltinThemeId>(WOONG_THEME_STARFIELD);
+  const [ecgPreviewFrame, setEcgPreviewFrame] = useState<Uint8ClampedArray | null>(null);
+  const [livePreviewCpm, setLivePreviewCpm] = useState<number>(0);
+  const ecgSimRef = useRef<EcgMonitorSim | null>(null);
+  const previewCpmRef = useRef<number>(0);
   const [widgets, setWidgets] = useState<WidgetLayoutCfg>(DEFAULT_WIDGETS);
 
   // Toast & Firmware Modal
@@ -128,6 +137,37 @@ export default function App() {
     }, Math.max(40, lcdFrameMs));
     return () => window.clearInterval(iv);
   }, [lcdFrames, lcdFrameMs]);
+
+  // Live procedural preview for Heartbeat ECG theme (reacts to real browser typing & decays to 0)
+  useEffect(() => {
+    if (lcdFrames !== null || builtinTheme !== WOONG_THEME_ECG) {
+      setEcgPreviewFrame(null);
+      return;
+    }
+    if (!ecgSimRef.current) {
+      ecgSimRef.current = new EcgMonitorSim();
+    }
+
+    const onAnyKey = (e: KeyboardEvent) => {
+      if (e.repeat) return;
+      previewCpmRef.current = Math.min(999, Math.round(previewCpmRef.current * 0.85 + 78));
+    };
+    window.addEventListener("keydown", onAnyKey);
+
+    const iv = window.setInterval(() => {
+      previewCpmRef.current =
+        previewCpmRef.current < 5 ? 0 : Math.round(previewCpmRef.current * 0.94);
+      const cpm = previewCpmRef.current;
+      setLivePreviewCpm(cpm);
+      const nextBuf = ecgSimRef.current!.step(cpm);
+      setEcgPreviewFrame(new Uint8ClampedArray(nextBuf));
+    }, 45);
+
+    return () => {
+      window.removeEventListener("keydown", onAnyKey);
+      window.clearInterval(iv);
+    };
+  }, [lcdFrames, builtinTheme]);
 
   const redirectHttpsUrl = useMemo(() => {
     if (typeof window === "undefined") return null;
@@ -458,6 +498,8 @@ export default function App() {
           ledPreview={ledState}
           lcdFrames={lcdFrames}
           lcdFrameIdx={lcdFrameIdx}
+          builtinEcgFrame={builtinTheme === WOONG_THEME_ECG ? ecgPreviewFrame : null}
+          liveCpm={builtinTheme === WOONG_THEME_ECG ? livePreviewCpm : null}
           widgets={widgets}
           activeLayerIndex={activeLayerIdx}
           onClickLcdBay={() => setActiveTab("lcd")}
@@ -553,6 +595,10 @@ export default function App() {
                 setLcdFrameMs(nextMs);
                 setLcdFrameIdx(0);
               }}
+              builtinTheme={builtinTheme}
+              onChangeBuiltinTheme={setBuiltinTheme}
+              builtinEcgFrame={ecgPreviewFrame}
+              liveCpm={livePreviewCpm}
               widgets={widgets}
               onChangeWidgets={setWidgets}
               dongleHid={dongleHid}
