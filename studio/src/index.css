@@ -75,6 +75,22 @@ body,
   box-shadow: 0 0 0 1px rgba(59, 164, 246, 0.35);
 }
 
+.woong-keycap-tested {
+  background: linear-gradient(180deg, #173329 0%, #11261e 100%);
+  border-color: #10b981;
+  border-bottom-color: #065f46;
+  box-shadow: inset 0 1px 0 rgba(110, 231, 183, 0.14), 0 2px 6px rgba(16, 185, 129, 0.14);
+}
+
+.woong-keycap-pressed {
+  background: linear-gradient(180deg, #1b4d6e 0%, #153b56 100%);
+  border-color: #38bdf8;
+  border-bottom-width: 1px;
+  border-bottom-color: #0284c7;
+  transform: translateY(2px);
+  box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.55), 0 0 14px rgba(56, 189, 248, 0.35);
+}
+
 /* Custom subtle dark scrollbar */
 ::-webkit-scrollbar {
   width: 7px;

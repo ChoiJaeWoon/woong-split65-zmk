@@ -1,5 +1,6 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
+  Activity,
   AlertTriangle,
   Cpu,
   Download,
@@ -34,8 +35,10 @@ import { KeymapTab } from "./components/KeymapTab";
 import { ComboTab } from "./components/ComboTab";
 import { LedTab } from "./components/LedTab";
 import { LcdStudioTab } from "./components/LcdStudioTab";
+import { KeyTesterTab, type KeyHistoryItem } from "./components/KeyTesterTab";
+import { mapKeyEventToPositions } from "./lib/keyTesterMap";
 
-type TabId = "keymap" | "combo" | "led" | "lcd";
+type TabId = "keymap" | "combo" | "tester" | "led" | "lcd";
 
 function createDefaultCombos(): ComboEntry[] {
   return Array.from({ length: 16 }, (_, idx) =>
@@ -96,6 +99,13 @@ export default function App() {
   // Toast & Firmware Modal
   const [toast, setToast] = useState<{ msg: string; tone: "ok" | "err" } | null>(null);
   const [showFwModal, setShowFwModal] = useState(false);
+
+  // Live 82-Key Tester state
+  const [pressedPositions, setPressedPositions] = useState<Set<number>>(() => new Set());
+  const [testedPositions, setTestedPositions] = useState<Set<number>>(() => new Set());
+  const [testerHistory, setTesterHistory] = useState<KeyHistoryItem[]>([]);
+  const historySeqRef = useRef<number>(1);
+  const lastKeyUpAtRef = useRef<Map<string, number>>(new Map());
 
   const notify = (msg: string, tone: "ok" | "err" = "ok") => {
     setToast({ msg, tone });
@@ -216,9 +226,121 @@ export default function App() {
       ? [combos[activeComboSlot].key1, combos[activeComboSlot].key2]
       : null;
 
+  // Global key listener when Keyboard Tester tab is active
+  useEffect(() => {
+    if (activeTab !== "tester" || showFwModal) {
+      setPressedPositions((prev) => (prev.size === 0 ? prev : new Set()));
+      return;
+    }
+
+    const pulseTimers = new Set<number>();
+
+    const scheduleAutoRelease = (positions: readonly number[], ms: number) => {
+      const tid = window.setTimeout(() => {
+        pulseTimers.delete(tid);
+        setPressedPositions((prev) => {
+          const next = new Set(prev);
+          for (const p of positions) next.delete(p);
+          return next;
+        });
+      }, ms);
+      pulseTimers.add(tid);
+    };
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      e.preventDefault();
+      if (e.repeat) return;
+
+      const positions = mapKeyEventToPositions(e.code, e.key);
+      const now = performance.now();
+      const prevUp = lastKeyUpAtRef.current.get(e.code);
+      const deltaMs = prevUp !== undefined ? Math.round(now - prevUp) : null;
+
+      if (positions.length > 0) {
+        setPressedPositions((prev) => {
+          const next = new Set(prev);
+          for (const p of positions) next.add(p);
+          return next;
+        });
+        setTestedPositions((prev) => {
+          const next = new Set(prev);
+          for (const p of positions) next.add(p);
+          return next;
+        });
+
+        // OS toggle/IME keys frequently omit matching keyup events
+        if (
+          e.code === "CapsLock" ||
+          e.code === "Lang1" ||
+          e.code === "Lang2" ||
+          e.code === "KanaMode" ||
+          e.key === "HangulMode" ||
+          e.key === "HanjaMode"
+        ) {
+          scheduleAutoRelease(positions, 220);
+        }
+      }
+
+      const id = historySeqRef.current++;
+      setTesterHistory((prev) => [
+        { id, code: e.code || e.key, key: e.key, positions, deltaMs },
+        ...prev.slice(0, 29),
+      ]);
+    };
+
+    const onKeyUp = (e: KeyboardEvent) => {
+      e.preventDefault();
+      lastKeyUpAtRef.current.set(e.code, performance.now());
+      const positions = mapKeyEventToPositions(e.code, e.key);
+      if (positions.length === 0) return;
+
+      // Windows PrintScreen fires keyup without keydown
+      if (e.code === "PrintScreen") {
+        setPressedPositions((prev) => {
+          const next = new Set(prev);
+          for (const p of positions) next.add(p);
+          return next;
+        });
+        setTestedPositions((prev) => {
+          const next = new Set(prev);
+          for (const p of positions) next.add(p);
+          return next;
+        });
+        const id = historySeqRef.current++;
+        setTesterHistory((prev) => [
+          { id, code: e.code, key: e.key, positions, deltaMs: null },
+          ...prev.slice(0, 29),
+        ]);
+        scheduleAutoRelease(positions, 180);
+        return;
+      }
+
+      setPressedPositions((prev) => {
+        const next = new Set(prev);
+        for (const p of positions) next.delete(p);
+        return next;
+      });
+    };
+
+    const onBlur = () => {
+      setPressedPositions(new Set());
+    };
+
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("keyup", onKeyUp);
+    window.addEventListener("blur", onBlur);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("keyup", onKeyUp);
+      window.removeEventListener("blur", onBlur);
+      for (const tid of pulseTimers) window.clearTimeout(tid);
+    };
+  }, [activeTab, showFwModal]);
+
   const tabs: Array<{ id: TabId; label: string; icon: typeof Keyboard }> = [
     { id: "keymap", label: "키맵 편집", icon: Keyboard },
     { id: "combo", label: "동시입력 콤보 (N+M=ㅠ)", icon: Layers },
+    { id: "tester", label: "키 입력 테스트", icon: Activity },
     { id: "led", label: "LED 조명", icon: SunMedium },
     { id: "lcd", label: "80×160 LCD 스튜디오", icon: MonitorPlay },
   ];
@@ -331,6 +453,8 @@ export default function App() {
           bindingLabels={bindingLabels}
           comboHighlightPair={activeComboHighlight}
           comboPickTarget={activeTab === "combo" ? comboPickTarget : null}
+          pressedPositions={activeTab === "tester" ? pressedPositions : undefined}
+          testedPositions={activeTab === "tester" ? testedPositions : undefined}
           ledPreview={ledState}
           lcdFrames={lcdFrames}
           lcdFrameIdx={lcdFrameIdx}
@@ -392,6 +516,20 @@ export default function App() {
               pickTarget={comboPickTarget}
               onSetPickTarget={setComboPickTarget}
               onNotify={notify}
+            />
+          )}
+
+          {activeTab === "tester" && (
+            <KeyTesterTab
+              pressedPositions={pressedPositions}
+              testedPositions={testedPositions}
+              history={testerHistory}
+              onReset={() => {
+                setPressedPositions(new Set());
+                setTestedPositions(new Set());
+                setTesterHistory([]);
+                lastKeyUpAtRef.current.clear();
+              }}
             />
           )}
 

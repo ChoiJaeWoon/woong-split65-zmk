@@ -24,13 +24,25 @@ import {
 } from "../protocol";
 import { encodeRgbaFramesToAlbum } from "../mediaEncoder";
 import { KEYS_82, findKeyByPos } from "../layout82";
+import { mapKeyEventToPositions } from "../keyTesterMap";
 
-describe("layout82 physical layout", () => {
+describe("layout82 physical layout & keyTesterMap", () => {
   it("defines all 82 keys with N at 64 and M at 65", () => {
     expect(KEYS_82).toHaveLength(82);
     expect(findKeyByPos(64)?.label).toBe("N");
     expect(findKeyByPos(65)?.label).toBe("M");
     expect(findKeyByPos(63)?.label).toBe("B");
+  });
+
+  it("maps standard keys, split spacebars, Korean IME keys, and Fn+Arrow PageUp/Down to 82-key positions", () => {
+    expect(mapKeyEventToPositions("Escape", "Escape")).toEqual([0]);
+    expect(mapKeyEventToPositions("Help", "Insert")).toEqual([30]);
+    expect(mapKeyEventToPositions("KeyB", "ㅠ")).toEqual([63]);
+    expect(mapKeyEventToPositions("Space", " ")).toEqual([74, 75]);
+    expect(mapKeyEventToPositions("Lang1", "HangulMode")).toEqual([76]);
+    expect(mapKeyEventToPositions(" final", "HangulMode")).toEqual([76]);
+    expect(mapKeyEventToPositions("Lang2", "HanjaMode")).toEqual([78]);
+    expect(mapKeyEventToPositions("PageUp", "PageUp")).toEqual([77, 70]);
   });
 });
 

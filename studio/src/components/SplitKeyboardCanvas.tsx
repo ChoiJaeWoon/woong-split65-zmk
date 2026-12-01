@@ -17,6 +17,8 @@ interface SplitKeyboardCanvasProps {
   bindingLabels?: Map<number, string>;
   comboHighlightPair?: [number, number] | null;
   comboPickTarget?: 1 | 2 | null;
+  pressedPositions?: ReadonlySet<number>;
+  testedPositions?: ReadonlySet<number>;
   ledPreview: LedPreviewState;
   lcdFrames: Uint8ClampedArray[] | null;
   lcdFrameIdx: number;
@@ -36,6 +38,8 @@ export function SplitKeyboardCanvas({
   bindingLabels,
   comboHighlightPair,
   comboPickTarget,
+  pressedPositions,
+  testedPositions,
   ledPreview,
   lcdFrames,
   lcdFrameIdx,
@@ -90,14 +94,38 @@ export function SplitKeyboardCanvas({
     const width = Math.round(k.wU * UNIT_PX - GAP_PX);
     const height = Math.round(k.hU * UNIT_PX - GAP_PX);
 
-    const isSelected = selectedPos === k.pos;
+    const isTesterMode = pressedPositions != null || testedPositions != null;
+    const isPressed = pressedPositions?.has(k.pos) ?? false;
+    const isTested = testedPositions?.has(k.pos) ?? false;
+    const isSelected = !isTesterMode && selectedPos === k.pos;
     const isComboPartner =
+      !isTesterMode &&
       comboHighlightPair != null &&
       (comboHighlightPair[0] === k.pos || comboHighlightPair[1] === k.pos);
 
     const liveLabel = bindingLabels?.get(k.pos);
     const primaryText = liveLabel ?? k.label;
     const showSub = !liveLabel && k.subLabel;
+
+    const stateClass = isPressed
+      ? "woong-keycap-pressed"
+      : isTested
+      ? "woong-keycap-tested"
+      : isSelected
+      ? "woong-keycap-selected"
+      : isComboPartner
+      ? "woong-keycap-combo"
+      : "";
+
+    const labelColorClass = isPressed
+      ? "text-[#e0f2fe]"
+      : isTested
+      ? "text-[#6ee7b7]"
+      : isSelected
+      ? "text-[#f5c96b]"
+      : isComboPartner
+      ? "text-[#7cc4fa]"
+      : "text-[#eceef2]";
 
     return (
       <button
@@ -106,24 +134,10 @@ export function SplitKeyboardCanvas({
         onClick={() => onSelectKey(k.pos)}
         style={{ left, top, width, height }}
         title={`Position #${k.pos} (${k.label})`}
-        className={`woong-keycap absolute flex flex-col justify-between p-1.5 text-left select-none cursor-pointer ${
-          isSelected
-            ? "woong-keycap-selected"
-            : isComboPartner
-            ? "woong-keycap-combo"
-            : ""
-        }`}
+        className={`woong-keycap absolute flex flex-col justify-between p-1.5 text-left select-none cursor-pointer ${stateClass}`}
       >
         <div className="flex items-start justify-between w-full leading-none">
-          <span
-            className={`text-[11px] font-medium tracking-tight truncate ${
-              isSelected
-                ? "text-[#f5c96b]"
-                : isComboPartner
-                ? "text-[#7cc4fa]"
-                : "text-[#eceef2]"
-            }`}
-          >
+          <span className={`text-[11px] font-medium tracking-tight truncate ${labelColorClass}`}>
             {primaryText}
           </span>
           <span className="font-mono-num text-[9px] text-[#5c6574]">
@@ -134,6 +148,11 @@ export function SplitKeyboardCanvas({
           <span className="text-[10px] text-[#8b95a5]">
             {showSub ? k.subLabel : ""}
           </span>
+          {isTested && !isPressed && (
+            <span className="font-mono-num text-[9px] text-emerald-400 font-bold">
+              ✓
+            </span>
+          )}
           {isComboPartner && (
             <span className="font-mono-num text-[9px] px-1 py-0.5 rounded bg-[#3ba4f6]/20 text-[#7cc4fa]">
               {comboHighlightPair?.[0] === k.pos ? "K1" : "K2"}
@@ -170,14 +189,29 @@ export function SplitKeyboardCanvas({
           )}
         </div>
         <div className="flex items-center gap-4 text-[11px] text-[#7c8696]">
-          <span className="flex items-center gap-1.5">
-            <span className="inline-block w-2.5 h-2.5 rounded-sm bg-[#d8a648]" />
-            선택된 키
-          </span>
-          <span className="flex items-center gap-1.5">
-            <span className="inline-block w-2.5 h-2.5 rounded-sm bg-[#3ba4f6]" />
-            동시입력 파트너
-          </span>
+          {pressedPositions != null || testedPositions != null ? (
+            <>
+              <span className="flex items-center gap-1.5">
+                <span className="inline-block w-2.5 h-2.5 rounded-sm bg-[#38bdf8]" />
+                누르는 중
+              </span>
+              <span className="flex items-center gap-1.5">
+                <span className="inline-block w-2.5 h-2.5 rounded-sm bg-[#10b981]" />
+                입력 확인됨 ({testedPositions?.size ?? 0}/82)
+              </span>
+            </>
+          ) : (
+            <>
+              <span className="flex items-center gap-1.5">
+                <span className="inline-block w-2.5 h-2.5 rounded-sm bg-[#d8a648]" />
+                선택된 키
+              </span>
+              <span className="flex items-center gap-1.5">
+                <span className="inline-block w-2.5 h-2.5 rounded-sm bg-[#3ba4f6]" />
+                동시입력 파트너
+              </span>
+            </>
+          )}
         </div>
       </div>
 
