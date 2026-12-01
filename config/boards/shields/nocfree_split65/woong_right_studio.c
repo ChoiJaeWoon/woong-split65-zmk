@@ -112,6 +112,8 @@ static struct woong_widget_cfg widget_cfg = {
 
 static uint8_t active_layer_idx;
 static uint8_t builtin_theme = WOONG_THEME_STARFIELD;
+static uint8_t user_rgb_en = 1U;
+static bool rgb_idle_blanked;
 static uint16_t live_cpm;
 static int64_t last_cpm_rx_ms;
 static bool album_valid;
@@ -142,6 +144,7 @@ static struct k_work rx_work;
 static struct k_work_delayable ui_refresh_work;
 static struct k_work_delayable save_widgets_work;
 static struct k_work_delayable save_theme_work;
+static struct k_work_delayable save_rgb_en_work;
 
 static inline uint16_t be_rgb565(uint8_t r, uint8_t g, uint8_t b)
 {
@@ -451,11 +454,30 @@ static void ensure_ext_power_on(void)
 static int right_activity_listener(const zmk_event_t *eh)
 {
     const struct zmk_activity_state_changed *ev = as_zmk_activity_state_changed(eh);
-    if (ev != NULL && ev->state == ZMK_ACTIVITY_ACTIVE) {
+    if (ev == NULL) {
+        return ZMK_EV_EVENT_BUBBLE;
+    }
+
+    if (ev->state == ZMK_ACTIVITY_ACTIVE) {
         ensure_ext_power_on();
+        uint8_t rgb_want;
+        k_mutex_lock(&album_mutex, K_FOREVER);
+        rgb_want = user_rgb_en;
+        k_mutex_unlock(&album_mutex);
+
+        if (rgb_idle_blanked) {
+            rgb_idle_blanked = false;
+            if (rgb_want != 0U) {
+                (void)zmk_rgb_underglow_on();
+            }
+        }
         if (bg_img_obj != NULL) {
             k_work_reschedule_for_queue(zmk_display_work_q(), &ui_refresh_work, K_NO_WAIT);
         }
+    } else if (!rgb_idle_blanked) {
+        /* Blank 3-pixel RGB bar in lockstep with LCD on IDLE (3m) and SLEEP (15m) */
+        rgb_idle_blanked = true;
+        (void)zmk_rgb_underglow_off();
     }
     return ZMK_EV_EVENT_BUBBLE;
 }
@@ -500,7 +522,13 @@ lv_obj_t *zmk_display_status_screen(void)
         render_default_starfield();
     }
     struct woong_widget_cfg w_snap = widget_cfg;
+    uint8_t rgb_want = user_rgb_en;
     k_mutex_unlock(&album_mutex);
+
+    /* Restore RGB after 15-min deep sleep even if pre-sleep idle wrote state.on=false to ZMK NVS */
+    if (rgb_want != 0U) {
+        (void)zmk_rgb_underglow_on();
+    }
 
     bg_img_obj = lv_img_create(scr);
     lv_img_set_src(bg_img_obj, &lcd_bg_dsc);
@@ -553,6 +581,20 @@ static int woong_right_settings_set(const char *name, size_t len, settings_read_
         }
         return rc;
     }
+    if (settings_name_steq(name, "rgb_en", &next) && !next) {
+        if (len != sizeof(user_rgb_en)) {
+            return -EINVAL;
+        }
+        uint8_t en = 1U;
+        int rc = read_cb(cb_arg, &en, sizeof(en));
+        if (rc >= 0) {
+            k_mutex_lock(&album_mutex, K_FOREVER);
+            user_rgb_en = en ? 1U : 0U;
+            k_mutex_unlock(&album_mutex);
+            return 0;
+        }
+        return rc;
+    }
     return -ENOENT;
 }
 
@@ -576,6 +618,16 @@ static void save_theme_handler(struct k_work *work)
     t = builtin_theme;
     k_mutex_unlock(&album_mutex);
     settings_save_one("woong/theme", &t, sizeof(t));
+}
+
+static void save_rgb_en_handler(struct k_work *work)
+{
+    ARG_UNUSED(work);
+    uint8_t en;
+    k_mutex_lock(&album_mutex, K_FOREVER);
+    en = user_rgb_en;
+    k_mutex_unlock(&album_mutex);
+    settings_save_one("woong/rgb_en", &en, sizeof(en));
 }
 
 /* BLE GATT Sync Service on Right Peripheral */
@@ -706,6 +758,7 @@ static void process_packet(uint8_t src, const uint8_t *p)
 
     case WOONG_OP_SET_RGB: {
         uint8_t sub = p[1];
+        uint8_t next_rgb_en = 0xFFU;
         if (sub != 0U) {
             const struct device *ep = DEVICE_DT_GET(DT_INST(0, zmk_ext_power_generic));
             if (device_is_ready(ep)) {
@@ -713,12 +766,25 @@ static void process_packet(uint8_t src, const uint8_t *p)
             }
         }
         if (sub == 0U) {
+            next_rgb_en = 0U;
             zmk_rgb_underglow_off();
         } else if (sub == 1U) {
+            next_rgb_en = 1U;
+            rgb_idle_blanked = false;
             zmk_rgb_underglow_on();
         } else if (sub == 2U) {
-            zmk_rgb_underglow_toggle();
+            bool cur_on = false;
+            (void)zmk_rgb_underglow_get_state(&cur_on);
+            next_rgb_en = cur_on ? 0U : 1U;
+            rgb_idle_blanked = false;
+            if (next_rgb_en != 0U) {
+                zmk_rgb_underglow_on();
+            } else {
+                zmk_rgb_underglow_off();
+            }
         } else if (sub == 3U) {
+            next_rgb_en = 1U;
+            rgb_idle_blanked = false;
             zmk_rgb_underglow_on();
             zmk_rgb_underglow_select_effect(p[2] % 4U);
             struct zmk_led_hsb c = {
@@ -733,6 +799,12 @@ static void process_packet(uint8_t src, const uint8_t *p)
             zmk_rgb_underglow_change_brt(-1);
         } else if (sub == 6U) {
             zmk_rgb_underglow_change_brt(1);
+        }
+        if (next_rgb_en != 0xFFU) {
+            k_mutex_lock(&album_mutex, K_FOREVER);
+            user_rgb_en = next_rgb_en;
+            k_mutex_unlock(&album_mutex);
+            k_work_reschedule(&save_rgb_en_work, K_MSEC(100));
         }
         if ((p[7] & WOONG_RGB_FLAG_NO_ACK) == 0U) {
             resp[0] = WOONG_OP_ACK;
@@ -1071,6 +1143,7 @@ static int woong_right_studio_init(void)
     k_work_init(&rx_work, rx_work_handler);
     k_work_init_delayable(&save_widgets_work, save_widgets_handler);
     k_work_init_delayable(&save_theme_work, save_theme_handler);
+    k_work_init_delayable(&save_rgb_en_work, save_rgb_en_handler);
 
     right_hid_dev = device_get_binding("HID_0");
     if (right_hid_dev != NULL) {
