@@ -76,8 +76,21 @@ K_MSGQ_DEFINE(dongle_tx_q, WOONG_PAYLOAD_LEN, 16, 4);
 static struct k_work dongle_rx_work;
 static struct k_work dongle_tx_work;
 static struct k_work_delayable save_combos_work;
+static struct k_work_delayable cpm_sync_work;
+static uint16_t dongle_cpm;
+static bool cpm_sync_active;
 static K_THREAD_STACK_DEFINE(dongle_rx_wq_stack, 1536);
 static struct k_work_q dongle_rx_wq;
+
+static void record_keystroke_for_cpm(void)
+{
+    uint32_t next = (uint32_t)dongle_cpm + 45U;
+    dongle_cpm = (uint16_t)MIN(next, 999U);
+    if (!cpm_sync_active) {
+        cpm_sync_active = true;
+        k_work_schedule(&cpm_sync_work, K_MSEC(40));
+    }
+}
 
 /* ==================== 1. Dynamic 16-Slot 2-Key Combo Engine ==================== */
 
@@ -250,6 +263,10 @@ static int woong_combo_pos_listener(const zmk_event_t *eh)
 
         /* Non-partner event arrived -> flush held key first, then fall through so rollover works! */
         flush_held_key();
+    }
+
+    if (ev->state && pos != 77U) {
+        record_keystroke_for_cpm();
     }
 
     if (ev->state) {
@@ -508,6 +525,25 @@ static int layer_sync_listener(const zmk_event_t *eh)
 ZMK_LISTENER(woong_layer_sync, layer_sync_listener);
 ZMK_SUBSCRIPTION(woong_layer_sync, zmk_layer_state_changed);
 
+static void cpm_sync_handler(struct k_work *work)
+{
+    ARG_UNUSED(work);
+
+    uint16_t snap = dongle_cpm;
+    uint8_t pkt[4] = { WOONG_OP_SET_CPM, 0, 0, 0 };
+    sys_put_le16(snap, &pkt[1]);
+    (void)forward_to_right_ble(pkt, sizeof(pkt));
+
+    if (snap == 0U) {
+        cpm_sync_active = false;
+        return;
+    }
+
+    uint16_t decayed = (uint16_t)(((uint32_t)snap * 13U) / 16U);
+    dongle_cpm = (decayed < 6U) ? 0U : decayed;
+    k_work_schedule(&cpm_sync_work, K_MSEC(250));
+}
+
 /* ==================== 3. Settings & WebHID Command Router ==================== */
 
 static int woong_dongle_settings_set(const char *name, size_t len, settings_read_cb read_cb,
@@ -719,6 +755,7 @@ static int woong_dongle_studio_init(void)
     k_work_init(&dongle_tx_work, dongle_tx_work_handler);
     k_work_init_delayable(&save_combos_work, save_combos_handler);
     k_work_init_delayable(&combo_timeout_work, combo_timeout_handler);
+    k_work_init_delayable(&cpm_sync_work, cpm_sync_handler);
 
     dongle_hid_dev = device_get_binding("HID_1");
     if (dongle_hid_dev != NULL) {

@@ -34,6 +34,7 @@
 #include <zmk/activity.h>
 #include <zmk/event_manager.h>
 #include <zmk/events/activity_state_changed.h>
+#include <zmk/events/position_state_changed.h>
 #include <zmk/battery.h>
 #include <zmk/usb.h>
 #include <zmk/rgb_underglow.h>
@@ -110,10 +111,24 @@ static struct woong_widget_cfg widget_cfg = {
 };
 
 static uint8_t active_layer_idx;
+static uint8_t builtin_theme = WOONG_THEME_STARFIELD;
+static uint16_t live_cpm;
+static int64_t last_cpm_rx_ms;
 static bool album_valid;
 static struct woong_album_header active_hdr;
 static uint16_t anim_frame_idx;
 static uint32_t star_tick;
+
+/* Phosphor-green ECG sweep state (80px circular trace, zero heap) */
+#define ECG_BASE_Y 82U
+static const int8_t ecg_wave_16[16] = {
+    0, -4, -9, -4, 0, 7, -26, -46, 18, 6, 0, -4, -11, -13, -7, 0
+};
+static uint8_t ecg_y_hist[WOONG_LCD_W];
+static bool ecg_hist_inited;
+static uint8_t ecg_cursor_x;
+static int8_t ecg_wave_idx = -1;
+static uint16_t ecg_steps_since_beat = 100U;
 
 /* Streaming upload state */
 static bool upload_active;
@@ -126,6 +141,7 @@ static uint16_t page_fill;
 static struct k_work rx_work;
 static struct k_work_delayable ui_refresh_work;
 static struct k_work_delayable save_widgets_work;
+static struct k_work_delayable save_theme_work;
 
 static inline uint16_t be_rgb565(uint8_t r, uint8_t g, uint8_t b)
 {
@@ -169,6 +185,101 @@ static void render_default_starfield(void)
     for (uint32_t y = 134U; y < WOONG_LCD_H; y++) {
         for (uint32_t x = 0; x < WOONG_LCD_W; x++) {
             lcd_fb[y * WOONG_LCD_W + x] = city;
+        }
+    }
+}
+
+static uint8_t ecg_next_sample_y(uint16_t cpm)
+{
+    uint16_t clamped = MIN(cpm, 999U);
+
+    if (ecg_wave_idx < 0 && clamped > 0U) {
+        uint32_t bpm = 55U + MIN(120U, ((uint32_t)clamped * 120U) / 700U);
+        uint16_t period_steps = (uint16_t)MAX(9U, (25U * 60U + (bpm / 2U)) / bpm);
+        if (ecg_steps_since_beat >= period_steps) {
+            ecg_wave_idx = 0;
+            ecg_steps_since_beat = 0U;
+        }
+    }
+
+    if (ecg_wave_idx >= 0 && ecg_wave_idx < 16) {
+        int32_t amp_pct = 58 + (int32_t)MIN(42U, ((uint32_t)MAX(1U, clamped) * 42U) / 550U);
+        int32_t dy = ((int32_t)ecg_wave_16[ecg_wave_idx] * amp_pct) / 100;
+        ecg_wave_idx++;
+        if (ecg_wave_idx >= 16) {
+            ecg_wave_idx = -1;
+        }
+        int32_t y = (int32_t)ECG_BASE_Y + dy;
+        return (uint8_t)CLAMP(y, 10, (int32_t)(WOONG_LCD_H - 24U));
+    }
+
+    return ECG_BASE_Y;
+}
+
+static void render_ecg_monitor(uint16_t cpm)
+{
+    if (!ecg_hist_inited) {
+        memset(ecg_y_hist, ECG_BASE_Y, sizeof(ecg_y_hist));
+        ecg_hist_inited = true;
+    }
+
+    ecg_steps_since_beat++;
+    for (uint8_t s = 0U; s < 2U; s++) {
+        ecg_cursor_x = (uint8_t)((ecg_cursor_x + 1U) % WOONG_LCD_W);
+        ecg_y_hist[ecg_cursor_x] = ecg_next_sample_y(cpm);
+    }
+
+    uint16_t c_bg   = be_rgb565(6, 13, 9);
+    uint16_t c_grid = be_rgb565(11, 26, 17);
+    uint16_t c_base = be_rgb565(14, 36, 22);
+
+    for (uint32_t y = 0U; y < WOONG_LCD_H; y++) {
+        bool gy = ((y % 16U) == 10U);
+        bool gb = (y == ECG_BASE_Y);
+        for (uint32_t x = 0U; x < WOONG_LCD_W; x++) {
+            bool gx = ((x % 16U) == 0U);
+            lcd_fb[y * WOONG_LCD_W + x] = gb ? c_base : ((gx || gy) ? c_grid : c_bg);
+        }
+    }
+
+    for (uint32_t x = 0U; x < WOONG_LCD_W; x++) {
+        uint32_t age = (ecg_cursor_x + WOONG_LCD_W - x) % WOONG_LCD_W;
+        if (age > (WOONG_LCD_W - 7U)) {
+            continue;
+        }
+
+        uint32_t prev_x = (x + WOONG_LCD_W - 1U) % WOONG_LCD_W;
+        uint32_t prev_age = (ecg_cursor_x + WOONG_LCD_W - prev_x) % WOONG_LCD_W;
+        uint8_t y_cur = ecg_y_hist[x];
+        uint8_t y_prev = (prev_age == age + 1U) ? ecg_y_hist[prev_x] : y_cur;
+        uint8_t y0 = MIN(y_cur, y_prev);
+        uint8_t y1 = MAX(y_cur, y_prev);
+
+        uint8_t r, g, b;
+        if (age <= 1U) {
+            r = 120U;
+            g = 255U;
+            b = 175U;
+        } else {
+            int32_t gv = 246 - (int32_t)((age * 11U) / 4U);
+            g = (uint8_t)MAX(46, gv);
+            r = (uint8_t)(((uint32_t)g * 21U) / 100U);
+            b = (uint8_t)(((uint32_t)g * 48U) / 100U);
+        }
+
+        uint16_t c_line = be_rgb565(r, g, b);
+        uint16_t c_halo = be_rgb565((uint8_t)((r * 35U) / 100U),
+                                    (uint8_t)((g * 38U) / 100U),
+                                    (uint8_t)((b * 35U) / 100U));
+
+        if (y0 > 0U) {
+            lcd_fb[(uint32_t)(y0 - 1U) * WOONG_LCD_W + x] = c_halo;
+        }
+        if ((uint32_t)(y1 + 1U) < WOONG_LCD_H) {
+            lcd_fb[(uint32_t)(y1 + 1U) * WOONG_LCD_W + x] = c_halo;
+        }
+        for (uint8_t y = y0; y <= y1; y++) {
+            lcd_fb[(uint32_t)y * WOONG_LCD_W + x] = c_line;
         }
     }
 }
@@ -260,14 +371,29 @@ static void ui_refresh_handler(struct k_work *work)
 
     uint32_t next_ms = 350U;
     struct woong_widget_cfg w_snap;
+    uint8_t t_snap;
+    uint16_t cpm_snap;
+
+    /* Local decay safety net if BLE packets stop or when running standalone over USB */
+    int64_t now_ms = k_uptime_get();
+    if (live_cpm > 0U && (now_ms - last_cpm_rx_ms) >= 320) {
+        uint16_t dec = (uint16_t)(((uint32_t)live_cpm * 13U) / 16U);
+        live_cpm = (dec < 6U) ? 0U : dec;
+        last_cpm_rx_ms = now_ms - 70;
+    }
 
     k_mutex_lock(&album_mutex, K_FOREVER);
     w_snap = widget_cfg;
+    t_snap = builtin_theme;
+    cpm_snap = live_cpm;
     if (bg_img_obj != NULL) {
         if (album_valid && active_hdr.frame_count > 0U) {
             render_album_frame_locked(anim_frame_idx);
             anim_frame_idx = (uint16_t)((anim_frame_idx + 1U) % active_hdr.frame_count);
             next_ms = CLAMP(active_hdr.frame_ms, 40U, 2000U);
+        } else if (t_snap == WOONG_THEME_ECG) {
+            render_ecg_monitor(cpm_snap);
+            next_ms = 40U;
         } else {
             star_tick++;
             render_default_starfield();
@@ -296,11 +422,17 @@ static void ui_refresh_handler(struct k_work *work)
     }
 
     if (lbl_layer != NULL) {
-        static const char *const layer_names[] = {"Base", "Fn", "L2", "L3"};
-        const char *nm = (active_layer_idx < ARRAY_SIZE(layer_names))
-                             ? layer_names[active_layer_idx]
-                             : "L?";
-        lv_label_set_text(lbl_layer, nm);
+        if (!album_valid && t_snap == WOONG_THEME_ECG && active_layer_idx == 0U) {
+            char cbuf[8];
+            snprintf(cbuf, sizeof(cbuf), "%u", cpm_snap);
+            lv_label_set_text(lbl_layer, cbuf);
+        } else {
+            static const char *const layer_names[] = {"Base", "Fn", "L2", "L3"};
+            const char *nm = (active_layer_idx < ARRAY_SIZE(layer_names))
+                                 ? layer_names[active_layer_idx]
+                                 : "L?";
+            lv_label_set_text(lbl_layer, nm);
+        }
         apply_widget_style(lbl_layer, &w_snap.layer);
     }
 
@@ -330,6 +462,20 @@ static int right_activity_listener(const zmk_event_t *eh)
 ZMK_LISTENER(woong_right_activity, right_activity_listener);
 ZMK_SUBSCRIPTION(woong_right_activity, zmk_activity_state_changed);
 
+static int right_local_pos_listener(const zmk_event_t *eh)
+{
+    const struct zmk_position_state_changed *ev = as_zmk_position_state_changed(eh);
+    if (ev != NULL && ev->state && ev->position != 77U &&
+        !zmk_split_bt_peripheral_is_connected()) {
+        live_cpm = (uint16_t)MIN((uint32_t)live_cpm + 45U, 999U);
+        last_cpm_rx_ms = k_uptime_get();
+    }
+    return ZMK_EV_EVENT_BUBBLE;
+}
+
+ZMK_LISTENER(woong_right_pos, right_local_pos_listener);
+ZMK_SUBSCRIPTION(woong_right_pos, zmk_position_state_changed);
+
 lv_obj_t *zmk_display_status_screen(void)
 {
     /* Runs inside main() AFTER settings_load(), overriding any stale NVS ext_power=false */
@@ -344,6 +490,8 @@ lv_obj_t *zmk_display_status_screen(void)
     check_album_on_boot();
     if (album_valid) {
         render_album_frame_locked(0U);
+    } else if (builtin_theme == WOONG_THEME_ECG) {
+        render_ecg_monitor(0U);
     } else {
         render_default_starfield();
     }
@@ -387,6 +535,20 @@ static int woong_right_settings_set(const char *name, size_t len, settings_read_
         }
         return rc;
     }
+    if (settings_name_steq(name, "theme", &next) && !next) {
+        if (len != sizeof(builtin_theme)) {
+            return -EINVAL;
+        }
+        uint8_t t = 0U;
+        int rc = read_cb(cb_arg, &t, sizeof(t));
+        if (rc >= 0) {
+            k_mutex_lock(&album_mutex, K_FOREVER);
+            builtin_theme = (t == WOONG_THEME_ECG) ? WOONG_THEME_ECG : WOONG_THEME_STARFIELD;
+            k_mutex_unlock(&album_mutex);
+            return 0;
+        }
+        return rc;
+    }
     return -ENOENT;
 }
 
@@ -400,6 +562,16 @@ static void save_widgets_handler(struct k_work *work)
     snap = widget_cfg;
     k_mutex_unlock(&album_mutex);
     settings_save_one("woong/widgets", &snap, sizeof(snap));
+}
+
+static void save_theme_handler(struct k_work *work)
+{
+    ARG_UNUSED(work);
+    uint8_t t;
+    k_mutex_lock(&album_mutex, K_FOREVER);
+    t = builtin_theme;
+    k_mutex_unlock(&album_mutex);
+    settings_save_one("woong/theme", &t, sizeof(t));
 }
 
 /* BLE GATT Sync Service on Right Peripheral */
@@ -501,6 +673,7 @@ static void process_packet(uint8_t src, const uint8_t *p)
         k_mutex_lock(&album_mutex, K_FOREVER);
         resp[4] = album_valid ? 1U : 0U;
         memcpy(&resp[5], &widget_cfg, sizeof(widget_cfg));
+        resp[23] = builtin_theme;
         k_mutex_unlock(&album_mutex);
         send_reply(src, resp);
         break;
@@ -509,6 +682,15 @@ static void process_packet(uint8_t src, const uint8_t *p)
         active_layer_idx = p[1];
         if (bg_img_obj != NULL) {
             k_work_reschedule_for_queue(zmk_display_work_q(), &ui_refresh_work, K_NO_WAIT);
+        }
+        break;
+
+    case WOONG_OP_SET_CPM:
+        live_cpm = MIN(sys_get_le16(&p[1]), 999U);
+        last_cpm_rx_ms = k_uptime_get();
+        if (bg_img_obj != NULL && !album_valid && builtin_theme == WOONG_THEME_ECG &&
+            zmk_activity_get_state() == ZMK_ACTIVITY_ACTIVE) {
+            k_work_schedule_for_queue(zmk_display_work_q(), &ui_refresh_work, K_NO_WAIT);
         }
         break;
 
@@ -575,6 +757,7 @@ static void process_packet(uint8_t src, const uint8_t *p)
     }
 
     case WOONG_OP_MEDIA_CLEAR: {
+        uint8_t next_theme = (p[1] == WOONG_THEME_ECG) ? WOONG_THEME_ECG : WOONG_THEME_STARFIELD;
         const struct flash_area *fa;
         if (flash_area_open(ALBUM_PART_ID, &fa) != 0) {
             resp[0] = WOONG_OP_ERR;
@@ -583,9 +766,16 @@ static void process_packet(uint8_t src, const uint8_t *p)
             break;
         }
         k_mutex_lock(&album_mutex, K_FOREVER);
+        bool had_album = album_valid;
         album_valid = false;
         upload_active = false;
-        int er = flash_area_erase(fa, 0U, ALBUM_SECTOR_SIZE);
+        builtin_theme = next_theme;
+        if (next_theme == WOONG_THEME_ECG) {
+            ecg_hist_inited = false;
+            ecg_cursor_x = 0U;
+            ecg_wave_idx = -1;
+        }
+        int er = had_album ? flash_area_erase(fa, 0U, ALBUM_SECTOR_SIZE) : 0;
         k_mutex_unlock(&album_mutex);
         flash_area_close(fa);
 
@@ -595,11 +785,13 @@ static void process_packet(uint8_t src, const uint8_t *p)
             send_reply(src, resp);
             break;
         }
+        k_work_reschedule(&save_theme_work, K_MSEC(100));
         if (bg_img_obj != NULL) {
             k_work_reschedule_for_queue(zmk_display_work_q(), &ui_refresh_work, K_NO_WAIT);
         }
         resp[0] = WOONG_OP_ACK;
         resp[1] = op;
+        resp[2] = next_theme;
         send_reply(src, resp);
         break;
     }
@@ -861,6 +1053,7 @@ static int woong_right_studio_init(void)
 {
     k_work_init(&rx_work, rx_work_handler);
     k_work_init_delayable(&save_widgets_work, save_widgets_handler);
+    k_work_init_delayable(&save_theme_work, save_theme_handler);
 
     right_hid_dev = device_get_binding("HID_0");
     if (right_hid_dev != NULL) {
