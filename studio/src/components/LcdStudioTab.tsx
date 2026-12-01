@@ -25,6 +25,7 @@ import {
   clampWidgetConfig,
   openWoongHidDevice,
   parseGetStateResponse,
+  resolveSyncedBuiltinTheme,
   type BuiltinThemeId,
   type HidDeviceHandle,
   type MediaUploadSpec,
@@ -230,7 +231,7 @@ export function LcdStudioTab({
           albumValid: parsed.albumValid,
         });
         onChangeWidgets(parsed.widgets);
-        onChangeBuiltinTheme(parsed.builtinTheme);
+        onChangeBuiltinTheme(resolveSyncedBuiltinTheme(parsed));
         if (!parsed.albumValid) {
           onChangeMedia(null, 120);
         }
@@ -282,6 +283,7 @@ export function LcdStudioTab({
         });
         await dev.sendAndWaitAck(buildSetWidgetsPacket(widgets), 4000);
         await dev.sendAndWaitAck(buildClearMediaPacket(builtinTheme), 5000);
+        setRightStatus((prev) => (prev ? { ...prev, albumValid: false } : prev));
         onNotify(
           isEcg
             ? "심전도(ECG) 모니터 테마와 위젯 배치가 적용되었습니다."
@@ -325,6 +327,7 @@ export function LcdStudioTab({
       }
 
       const elapsedSec = ((performance.now() - startedAt) / 1000).toFixed(1);
+      setRightStatus((prev) => (prev ? { ...prev, albumValid: true } : prev));
       onNotify(
         `${
           mode === "wired" ? "유선 직결" : "무선 동글 경유"

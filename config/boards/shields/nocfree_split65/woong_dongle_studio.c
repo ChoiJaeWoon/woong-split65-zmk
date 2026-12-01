@@ -12,6 +12,7 @@
 
 #include <zephyr/kernel.h>
 #include <zephyr/init.h>
+#include <zephyr/irq.h>
 #include <zephyr/device.h>
 #include <zephyr/settings/settings.h>
 #include <zephyr/usb/usb_device.h>
@@ -84,10 +85,17 @@ static struct k_work_q dongle_rx_wq;
 
 static void record_keystroke_for_cpm(void)
 {
+    bool need_sched = false;
+    unsigned int key = irq_lock();
     uint32_t next = (uint32_t)dongle_cpm + 45U;
     dongle_cpm = (uint16_t)MIN(next, 999U);
     if (!cpm_sync_active) {
         cpm_sync_active = true;
+        need_sched = true;
+    }
+    irq_unlock(key);
+
+    if (need_sched) {
         k_work_schedule(&cpm_sync_work, K_MSEC(40));
     }
 }
@@ -529,19 +537,25 @@ static void cpm_sync_handler(struct k_work *work)
 {
     ARG_UNUSED(work);
 
+    bool keep_going = false;
+    unsigned int key = irq_lock();
     uint16_t snap = dongle_cpm;
+    if (snap == 0U) {
+        cpm_sync_active = false;
+    } else {
+        uint16_t decayed = (uint16_t)(((uint32_t)snap * 13U) / 16U);
+        dongle_cpm = (decayed < 6U) ? 0U : decayed;
+        keep_going = true;
+    }
+    irq_unlock(key);
+
     uint8_t pkt[4] = { WOONG_OP_SET_CPM, 0, 0, 0 };
     sys_put_le16(snap, &pkt[1]);
     (void)forward_to_right_ble(pkt, sizeof(pkt));
 
-    if (snap == 0U) {
-        cpm_sync_active = false;
-        return;
+    if (keep_going) {
+        k_work_schedule(&cpm_sync_work, K_MSEC(250));
     }
-
-    uint16_t decayed = (uint16_t)(((uint32_t)snap * 13U) / 16U);
-    dongle_cpm = (decayed < 6U) ? 0U : decayed;
-    k_work_schedule(&cpm_sync_work, K_MSEC(250));
 }
 
 /* ==================== 3. Settings & WebHID Command Router ==================== */

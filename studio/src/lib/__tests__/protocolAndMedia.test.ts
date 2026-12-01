@@ -23,6 +23,7 @@ import {
   getSecureRedirectUrl,
   parseComboPageResponse,
   parseGetStateResponse,
+  resolveSyncedBuiltinTheme,
 } from "../protocol";
 import { encodeRgbaFramesToAlbum } from "../mediaEncoder";
 import { KEYS_82, findKeyByPos } from "../layout82";
@@ -147,7 +148,15 @@ describe("protocol binary framing & Review Focus guards", () => {
     ack[3] = 1;
     ack[4] = 0;
     ack[23] = WOONG_THEME_ECG;
-    expect(parseGetStateResponse(ack)?.builtinTheme).toBe(WOONG_THEME_ECG);
+    const idleEcgState = parseGetStateResponse(ack)!;
+    expect(idleEcgState.builtinTheme).toBe(WOONG_THEME_ECG);
+    expect(resolveSyncedBuiltinTheme(idleEcgState)).toBe(WOONG_THEME_ECG);
+
+    // When custom flash GIF is active (albumValid === true), do not hijack preview into ECG mode
+    ack[4] = 1;
+    const customGifState = parseGetStateResponse(ack)!;
+    expect(customGifState.albumValid).toBe(true);
+    expect(resolveSyncedBuiltinTheme(customGifState)).toBe(WOONG_THEME_STARFIELD);
 
     const bl = buildBootloaderPacket();
     expect(bl[0]).toBe(WOONG_OP_BOOTLOADER);

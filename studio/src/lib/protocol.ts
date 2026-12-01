@@ -167,6 +167,10 @@ export function parseGetStateResponse(resp63: Uint8Array): RightDeviceState | nu
   };
 }
 
+export function resolveSyncedBuiltinTheme(state: RightDeviceState): BuiltinThemeId {
+  return state.albumValid ? WOONG_THEME_STARFIELD : state.builtinTheme;
+}
+
 export function clampWidgetConfig(cfg: WidgetLayoutCfg): WidgetLayoutCfg {
   const clampOne = (w: WidgetItemCfg): WidgetItemCfg => ({
     ...w,
