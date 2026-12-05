@@ -116,6 +116,7 @@ static struct woong_combo_entry combo_table[WOONG_MAX_COMBOS] = {
 static bool pending_hold_active;
 static struct zmk_position_state_changed_event held_ev;
 static uint32_t held_pos;
+static uint8_t last_key_pos = 0xFFU;
 static struct k_work_delayable combo_timeout_work;
 
 static bool active_combo_latched;
@@ -212,6 +213,9 @@ static int woong_combo_pos_listener(const zmk_event_t *eh)
 
     uint32_t pos = ev->position;
     uint8_t top_layer = zmk_keymap_highest_layer_active();
+    if (ev->state) {
+        last_key_pos = (uint8_t)MIN(pos, 254U);
+    }
 
     /* Mirror Fn-layer RGB underglow keys (27=BRD, 28=BRI, 35=TOG, 36=EFF) to Right 3-pixel bar */
     if (ev->state && top_layer == 1U) {
@@ -302,6 +306,8 @@ static struct bt_uuid_128 sync_ack_uuid = BT_UUID_INIT_128(WOONG_SYNC_ACK_UUID_V
 static struct bt_uuid_16 ccc_uuid = BT_UUID_INIT_16(BT_UUID_GATT_CCC_VAL);
 
 struct conn_sync_ctx {
+    struct k_work_delayable disc_work;
+    struct bt_conn *conn;
     struct bt_gatt_exchange_params mtu_params;
     struct bt_gatt_discover_params disc_params;
     struct bt_gatt_subscribe_params sub_params;
@@ -477,6 +483,29 @@ static void mtu_exchange_cb(struct bt_conn *conn, uint8_t err,
     start_sync_discovery(conn);
 }
 
+static void sync_disc_work_handler(struct k_work *work)
+{
+    struct k_work_delayable *dwork = k_work_delayable_from_work(work);
+    struct conn_sync_ctx *ctx = CONTAINER_OF(dwork, struct conn_sync_ctx, disc_work);
+    struct bt_conn *c = NULL;
+
+    unsigned int key = irq_lock();
+    if (ctx->conn != NULL) {
+        c = bt_conn_ref(ctx->conn);
+    }
+    irq_unlock(key);
+
+    if (c == NULL) {
+        return;
+    }
+
+    ctx->mtu_params.func = mtu_exchange_cb;
+    if (bt_gatt_exchange_mtu(c, &ctx->mtu_params) != 0) {
+        start_sync_discovery(c);
+    }
+    bt_conn_unref(c);
+}
+
 static void on_bt_connected(struct bt_conn *conn, uint8_t err)
 {
     if (err != 0U) {
@@ -491,15 +520,54 @@ static void on_bt_connected(struct bt_conn *conn, uint8_t err)
         return;
     }
     struct conn_sync_ctx *ctx = &conn_ctxs[idx];
-    ctx->mtu_params.func = mtu_exchange_cb;
-    if (bt_gatt_exchange_mtu(conn, &ctx->mtu_params) != 0) {
-        start_sync_discovery(conn);
+    struct bt_conn *old = NULL;
+    unsigned int key = irq_lock();
+    old = ctx->conn;
+    ctx->conn = bt_conn_ref(conn);
+    irq_unlock(key);
+    if (old != NULL) {
+        bt_conn_unref(old);
     }
+
+    /* Delay GATT/MTU discovery so ZMK Split Central finishes SMP bonding & discovery first */
+    k_work_reschedule(&ctx->disc_work, K_MSEC(1500));
+}
+
+static void on_bt_security_changed(struct bt_conn *conn, bt_security_t level,
+                                   enum bt_security_err err)
+{
+    if (err != BT_SECURITY_ERR_SUCCESS || level < BT_SECURITY_L2) {
+        return;
+    }
+    struct bt_conn_info info;
+    if (bt_conn_get_info(conn, &info) != 0 || info.role != BT_CONN_ROLE_CENTRAL) {
+        return;
+    }
+    uint8_t idx = bt_conn_index(conn);
+    if (idx >= CONFIG_BT_MAX_CONN) {
+        return;
+    }
+    k_work_reschedule(&conn_ctxs[idx].disc_work, K_MSEC(600));
 }
 
 static void on_bt_disconnected(struct bt_conn *conn, uint8_t reason)
 {
     ARG_UNUSED(reason);
+    uint8_t idx = bt_conn_index(conn);
+    if (idx < CONFIG_BT_MAX_CONN) {
+        struct conn_sync_ctx *ctx = &conn_ctxs[idx];
+        k_work_cancel_delayable(&ctx->disc_work);
+        struct bt_conn *old = NULL;
+        unsigned int key = irq_lock();
+        if (ctx->conn == conn) {
+            old = ctx->conn;
+            ctx->conn = NULL;
+        }
+        irq_unlock(key);
+        if (old != NULL) {
+            bt_conn_unref(old);
+        }
+    }
     if (conn == right_conn) {
         bt_conn_unref(right_conn);
         right_conn = NULL;
@@ -510,7 +578,19 @@ static void on_bt_disconnected(struct bt_conn *conn, uint8_t reason)
 BT_CONN_CB_DEFINE(woong_dongle_conn_cbs) = {
     .connected = on_bt_connected,
     .disconnected = on_bt_disconnected,
+    .security_changed = on_bt_security_changed,
 };
+
+static void count_central_conn_cb(struct bt_conn *conn, void *data)
+{
+    uint8_t *cnt = (uint8_t *)data;
+    struct bt_conn_info info;
+    if (bt_conn_get_info(conn, &info) == 0 &&
+        info.role == BT_CONN_ROLE_CENTRAL &&
+        info.state == BT_CONN_STATE_CONNECTED) {
+        (*cnt)++;
+    }
+}
 
 static int forward_to_right_ble(const uint8_t *pkt, size_t len)
 {
@@ -620,13 +700,18 @@ static void dongle_rx_work_handler(struct k_work *work)
         uint8_t op = p[0];
 
         switch (op) {
-        case WOONG_OP_PING:
+        case WOONG_OP_PING: {
+            uint8_t central_cnt = 0U;
+            bt_conn_foreach(BT_CONN_TYPE_LE, count_central_conn_cb, &central_cnt);
             resp[0] = WOONG_OP_ACK;
             resp[1] = op;
             resp[2] = (right_conn != NULL && right_cmd_handle != 0U) ? 1U : 0U;
             resp[3] = zmk_keymap_highest_layer_active();
+            resp[4] = central_cnt;
+            resp[5] = last_key_pos;
             queue_usb_reply(resp);
             break;
+        }
 
         case WOONG_OP_GET_STATE:
             if (forward_to_right_ble(p, WOONG_PAYLOAD_LEN) != 0) {
@@ -770,6 +855,9 @@ static int woong_dongle_studio_init(void)
     k_work_init_delayable(&save_combos_work, save_combos_handler);
     k_work_init_delayable(&combo_timeout_work, combo_timeout_handler);
     k_work_init_delayable(&cpm_sync_work, cpm_sync_handler);
+    for (size_t i = 0; i < ARRAY_SIZE(conn_ctxs); i++) {
+        k_work_init_delayable(&conn_ctxs[i].disc_work, sync_disc_work_handler);
+    }
 
     dongle_hid_dev = device_get_binding("HID_1");
     if (dongle_hid_dev != NULL) {
