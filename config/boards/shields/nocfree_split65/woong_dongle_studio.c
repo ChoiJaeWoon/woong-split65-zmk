@@ -35,6 +35,8 @@
 #include <zmk/events/position_state_changed.h>
 #include <zmk/events/keycode_state_changed.h>
 #include <zmk/events/layer_state_changed.h>
+#include <zmk/events/battery_state_changed.h>
+#include <zmk/split/central.h>
 #include <zmk/keymap.h>
 #include <zmk/keys.h>
 #include <zmk/rgb_underglow.h>
@@ -48,6 +50,7 @@
 #define NUM_POS_KEYS 82U
 
 static int forward_to_right_ble(const uint8_t *pkt, size_t len);
+static void sync_batt_to_right(void);
 
 static const uint8_t dongle_hid_report_desc[] = {
     0x06, 0x60, 0xFF, /* Usage Page (0xFF60) */
@@ -447,9 +450,10 @@ static uint8_t gatt_discover_cb(struct bt_conn *conn, const struct bt_gatt_attr 
         }
         right_cmd_handle = ctx->cmd_handle;
 
-        /* Sync initial active layer right after MTU + GATT discovery complete */
+        /* Sync initial active layer & peripheral battery levels right after GATT discovery */
         uint8_t pkt[4] = { WOONG_OP_SET_LAYER, zmk_keymap_highest_layer_active(), 0, 0 };
         bt_gatt_write_without_response(conn, right_cmd_handle, pkt, sizeof(pkt), false);
+        sync_batt_to_right();
         return BT_GATT_ITER_STOP;
     }
 
@@ -599,6 +603,28 @@ static int forward_to_right_ble(const uint8_t *pkt, size_t len)
     }
     return bt_gatt_write_without_response(right_conn, right_cmd_handle, pkt, len, false);
 }
+
+static void sync_batt_to_right(void)
+{
+    uint8_t s0 = 0xFFU;
+    uint8_t s1 = 0xFFU;
+    (void)zmk_split_central_get_peripheral_battery_level(0U, &s0);
+    (void)zmk_split_central_get_peripheral_battery_level(1U, &s1);
+    uint8_t pkt[4] = { WOONG_OP_SET_BATT, s0, s1, 0U };
+    (void)forward_to_right_ble(pkt, sizeof(pkt));
+}
+
+static int batt_sync_listener(const zmk_event_t *eh)
+{
+    if (as_zmk_peripheral_battery_state_changed(eh) == NULL) {
+        return ZMK_EV_EVENT_BUBBLE;
+    }
+    sync_batt_to_right();
+    return ZMK_EV_EVENT_BUBBLE;
+}
+
+ZMK_LISTENER(woong_batt_sync, batt_sync_listener);
+ZMK_SUBSCRIPTION(woong_batt_sync, zmk_peripheral_battery_state_changed);
 
 static int layer_sync_listener(const zmk_event_t *eh)
 {

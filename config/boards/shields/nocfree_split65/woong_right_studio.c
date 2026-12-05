@@ -101,16 +101,19 @@ static const lv_img_dsc_t lcd_bg_dsc = {
 
 static lv_obj_t *bg_img_obj;
 static lv_obj_t *lbl_bat;
+static lv_obj_t *lbl_bat_r;
 static lv_obj_t *lbl_ble;
 static lv_obj_t *lbl_layer;
 
 static struct woong_widget_cfg widget_cfg = {
-    .bat   = { .flags = WOONG_WFLAG_VISIBLE | WOONG_WFLAG_DARK_PILL, .x = 4,  .y = 4,   .fg_rgb565 = 0x4EE9 },
-    .ble   = { .flags = WOONG_WFLAG_VISIBLE | WOONG_WFLAG_DARK_PILL, .x = 48, .y = 4,   .fg_rgb565 = 0x3DF9 },
+    .bat   = { .flags = WOONG_WFLAG_VISIBLE | WOONG_WFLAG_DARK_PILL, .x = 2,  .y = 4,   .fg_rgb565 = 0x4EE9 },
+    .ble   = { .flags = WOONG_WFLAG_VISIBLE | WOONG_WFLAG_DARK_PILL, .x = 40, .y = 140, .fg_rgb565 = 0x3DF9 },
     .layer = { .flags = WOONG_WFLAG_VISIBLE | WOONG_WFLAG_DARK_PILL, .x = 4,  .y = 140, .fg_rgb565 = 0xFE43 },
 };
 
 static uint8_t active_layer_idx;
+static uint8_t peer_bat_s0 = 0xFFU;
+static uint8_t peer_bat_s1 = 0xFFU;
 static uint8_t builtin_theme = WOONG_THEME_STARFIELD;
 static uint8_t user_rgb_en = 1U;
 static bool rgb_idle_blanked;
@@ -377,6 +380,8 @@ static void ui_refresh_handler(struct k_work *work)
     bool album_snap;
     uint8_t t_snap;
     uint16_t cpm_snap;
+    uint8_t s0_snap;
+    uint8_t s1_snap;
     int64_t now_ms = k_uptime_get();
 
     k_mutex_lock(&album_mutex, K_FOREVER);
@@ -390,6 +395,8 @@ static void ui_refresh_handler(struct k_work *work)
     album_snap = album_valid;
     t_snap = builtin_theme;
     cpm_snap = live_cpm;
+    s0_snap = peer_bat_s0;
+    s1_snap = peer_bat_s1;
     if (bg_img_obj != NULL) {
         if (album_snap && active_hdr.frame_count > 0U) {
             render_album_frame_locked(anim_frame_idx);
@@ -410,19 +417,46 @@ static void ui_refresh_handler(struct k_work *work)
         lv_obj_invalidate(bg_img_obj);
     }
 
+    bool ble_conn = zmk_split_bt_peripheral_is_connected();
+    uint8_t r_soc = zmk_battery_state_of_charge();
+    uint8_t l_soc = 0xFFU;
+    if (ble_conn && s0_snap <= 100U && s1_snap <= 100U) {
+        int d0 = (int)s0_snap - (int)r_soc;
+        int d1 = (int)s1_snap - (int)r_soc;
+        if (d0 < 0) {
+            d0 = -d0;
+        }
+        if (d1 < 0) {
+            d1 = -d1;
+        }
+        l_soc = (d0 <= d1) ? s1_snap : s0_snap;
+    }
+
     if (lbl_bat != NULL) {
         char buf[16];
-        uint8_t soc = zmk_battery_state_of_charge();
-        bool usb_pwr = zmk_usb_is_powered();
-        snprintf(buf, sizeof(buf), "%s%u%%", usb_pwr ? LV_SYMBOL_CHARGE : "", soc);
+        if (l_soc <= 100U) {
+            snprintf(buf, sizeof(buf), "L%u%%", l_soc);
+        } else {
+            snprintf(buf, sizeof(buf), "L--");
+        }
         lv_label_set_text(lbl_bat, buf);
         apply_widget_style(lbl_bat, &w_snap.bat);
     }
 
+    if (lbl_bat_r != NULL) {
+        char buf_r[16];
+        snprintf(buf_r, sizeof(buf_r), "R%u%%", r_soc);
+        lv_label_set_text(lbl_bat_r, buf_r);
+        apply_widget_style(lbl_bat_r, &w_snap.bat);
+        lv_obj_align(lbl_bat_r, LV_ALIGN_TOP_RIGHT, -2, MIN(w_snap.bat.y, 148U));
+    }
+
     if (lbl_ble != NULL) {
-        bool conn = zmk_split_bt_peripheral_is_connected();
-        lv_label_set_text(lbl_ble, conn ? (LV_SYMBOL_WIFI " OK") : (LV_SYMBOL_WIFI " --"));
+        lv_label_set_text(lbl_ble, ble_conn ? (LV_SYMBOL_WIFI " OK") : (LV_SYMBOL_WIFI " --"));
         apply_widget_style(lbl_ble, &w_snap.ble);
+        if (w_snap.ble.x == 40U && w_snap.ble.y == 140U) {
+            lv_obj_align(lbl_ble, LV_ALIGN_BOTTOM_RIGHT, -2, -4);
+        }
     }
 
     if (lbl_layer != NULL) {
@@ -535,11 +569,17 @@ lv_obj_t *zmk_display_status_screen(void)
     lv_obj_set_pos(bg_img_obj, 0, 0);
 
     lbl_bat = lv_label_create(scr);
+    lbl_bat_r = lv_label_create(scr);
     lbl_ble = lv_label_create(scr);
     lbl_layer = lv_label_create(scr);
 
     apply_widget_style(lbl_bat, &w_snap.bat);
+    apply_widget_style(lbl_bat_r, &w_snap.bat);
+    lv_obj_align(lbl_bat_r, LV_ALIGN_TOP_RIGHT, -2, MIN(w_snap.bat.y, 148U));
     apply_widget_style(lbl_ble, &w_snap.ble);
+    if (w_snap.ble.x == 40U && w_snap.ble.y == 140U) {
+        lv_obj_align(lbl_ble, LV_ALIGN_BOTTOM_RIGHT, -2, -4);
+    }
     apply_widget_style(lbl_layer, &w_snap.layer);
 
     k_work_init_delayable(&ui_refresh_work, ui_refresh_handler);
@@ -737,6 +777,16 @@ static void process_packet(uint8_t src, const uint8_t *p)
     case WOONG_OP_SET_LAYER:
         active_layer_idx = p[1];
         if (bg_img_obj != NULL) {
+            k_work_reschedule_for_queue(zmk_display_work_q(), &ui_refresh_work, K_NO_WAIT);
+        }
+        break;
+
+    case WOONG_OP_SET_BATT:
+        k_mutex_lock(&album_mutex, K_FOREVER);
+        peer_bat_s0 = p[1];
+        peer_bat_s1 = p[2];
+        k_mutex_unlock(&album_mutex);
+        if (bg_img_obj != NULL && zmk_activity_get_state() == ZMK_ACTIVITY_ACTIVE) {
             k_work_reschedule_for_queue(zmk_display_work_q(), &ui_refresh_work, K_NO_WAIT);
         }
         break;

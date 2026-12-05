@@ -40,6 +40,7 @@
 #define WOONG_OP_SET_LAYER    0x1AU
 #define WOONG_OP_SET_CPM      0x1BU /* Internal Dongle -> Right 16-bit typing speed (CPM) sync */
 #define WOONG_OP_SET_WIDGETS  0x1CU
+#define WOONG_OP_SET_BATT     0x1DU /* Internal Dongle -> Right peripheral battery sync [op, s0, s1] */
 #define WOONG_OP_MEDIA_START  0x20U
 #define WOONG_OP_MEDIA_CHUNK  0x21U
 #define WOONG_OP_MEDIA_COMMIT 0x22U
